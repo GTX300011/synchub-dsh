@@ -45,11 +45,16 @@ function readPluginConfig(raw) {
   const listed = Array.isArray(rawObject.allow) ? rawObject.allow : [];
   const allow = [...new Set(listed.filter(name => typeof name === 'string').map(name => name.trim())
     .filter(name => name.length > 0 && allowedBundleName(name)))];
-  const enabled = rawObject.enabled === undefined ? allow.length > 0 : rawObject.enabled === true;
-  if (!enabled) return { enabled: false, allow: [] };
+  // Auto-install is the default convenience mode: when enabled, all installed
+  // portable third-party plugins are managed and remote missing plugins are
+  // installed from the synced manifest. It can be explicitly turned off.
+  const autoInstall = rawObject.autoInstall !== false;
+  const enabled = rawObject.enabled === undefined ? (allow.length > 0 || autoInstall) : rawObject.enabled === true;
+  if (!enabled) return { enabled: false, allow: [], autoInstall };
   return {
     enabled: true,
     allow,
+    autoInstall,
   };
 }
 
@@ -67,6 +72,17 @@ const ENTRY_LABELS = {
   'opencode-go': 'OpenCode Go',
   'ui-cua': '电脑操作',
   'llm-pi-ai': '自定义模型提供方',
+};
+
+const SYSTEM_ENTRY_IDS = [
+  'agent-default-model', 'ui-chat', 'ui-settings', 'ui-settings-account',
+  'agent-preset-registry', 'llm-pi-ai', 'ui-cua',
+];
+// Config entries owned by known third-party plugins. The authoritative owner
+// is `entry.options.name` from editor.configuration(); this fallback keeps the
+// classification stable even if the plugin is temporarily unavailable.
+const PLUGIN_CONFIG_OWNERS = {
+  'opencode-go': 'dsh-opencode-go',
 };
 
 function normalizeCredentials(raw, fallback) {
@@ -153,6 +169,62 @@ export function apply(ctx, config = {}) {
   const editor = ctx.configEditor ?? ctx.get?.('configEditor');
   const profileDir = path.join(dshHome, 'profiles', safeProfileName(profileName));
 
+  function entryOwnerMap() {
+    const owners = { ...PLUGIN_CONFIG_OWNERS };
+    let configuration = [];
+    try { configuration = typeof editor?.configuration === 'function' ? editor.configuration() : []; } catch { /* keep fallbacks */ }
+    for (const info of configuration) {
+      const id = info?.entry?.options?.id;
+      const owner = info?.entry?.options?.name;
+      if (id && owner) owners[id] = owner;
+    }
+    return owners;
+  }
+
+  function isOfficialOwner(owner) {
+    return typeof owner === 'string' && owner.startsWith('@deepseek-ai/');
+  }
+
+  function systemEntriesOnly(entries) {
+    const owners = entryOwnerMap();
+    return [...new Set((Array.isArray(entries) ? entries : []).filter(id => {
+      const owner = owners[id];
+      return !owner || isOfficialOwner(owner);
+    }))];
+  }
+
+  function effectivePluginNames(settings) {
+    const pluginConfig = readPluginConfig(settings?.plugins);
+    if (!pluginConfig.enabled) return [];
+    if (pluginConfig.autoInstall) {
+      return [...new Set([...installedPortablePluginNames(profileDir), ...pluginConfig.allow])];
+    }
+    return pluginConfig.allow;
+  }
+
+  function effectiveEntriesFor(settings) {
+    const owners = entryOwnerMap();
+    const system = (settings?.entries ?? []).filter(id => {
+      const owner = owners[id];
+      return !owner || isOfficialOwner(owner);
+    });
+    const selectedPlugins = new Set(effectivePluginNames(settings));
+    if (selectedPlugins.size === 0) return [...new Set(system)];
+    const extras = [];
+    let configuration = [];
+    try { configuration = typeof editor?.configuration === 'function' ? editor.configuration() : []; } catch { /* none */ }
+    for (const info of configuration) {
+      const id = info?.entry?.options?.id;
+      if (!id || id === selfEntryId || system.includes(id)) continue;
+      const owner = owners[id];
+      if (!owner || isOfficialOwner(owner) || !selectedPlugins.has(owner)) continue;
+      let present = false;
+      try { present = readLocalEntryState(info)?.present === true; } catch { /* ignore */ }
+      if (present) extras.push(id);
+    }
+    return [...new Set([...system, ...extras])];
+  }
+
   function readPanelSettings() {
     try {
       const parsed = JSON.parse(fs.readFileSync(panelFile, 'utf8'));
@@ -190,6 +262,10 @@ export function apply(ctx, config = {}) {
     folders: initialFolders,
     watch: initialPanel.watch !== false,
   };
+  // Older panel files stored plugin-owned config entries (for example
+  // opencode-go) in the flat entries list. Keep only DSH system entries there;
+  // plugin entries are derived from the selected plugins at runtime.
+  current.entries = systemEntriesOnly(current.entries);
   if (!current.token) current.token = process.env[tokenEnv] || '';
 
   let stack = null;
@@ -209,7 +285,9 @@ export function apply(ctx, config = {}) {
   function startStack(settings) {
     if (!editor) return null;
     const pluginConfig = readPluginConfig(settings.plugins);
-    const hasWork = (settings.entries?.length || 0) > 0 || (pluginConfig.enabled && pluginConfig.allow.length > 0)
+    const effectiveEntries = effectiveEntriesFor(settings);
+    const managedPlugins = effectivePluginNames(settings);
+    const hasWork = effectiveEntries.length > 0 || pluginConfig.enabled
       || settings.credentials?.enabled === true || (settings.folders?.length || 0) > 0;
     if (!settings.serverUrl || !settings.workspace || !hasWork) {
       logError(logger, 'not started: configure serverUrl, workspace and at least one sync item');
@@ -234,19 +312,20 @@ export function apply(ctx, config = {}) {
       serverUrl: settings.serverUrl, token: settings.token, workspace: settings.workspace, timeoutMs, syncLog,
     });
     const engine = new SyncEngine({
-      client, editor, entries: settings.entries, stateStore, state, selfEntryId, logger, intervalMs, eventDriven: true, syncLog,
+      client, editor, entries: effectiveEntries, stateStore, state, selfEntryId, logger, intervalMs, eventDriven: true, syncLog,
     });
     let pluginEngine = null;
     if (pluginConfig.enabled) {
       const pluginManager = typeof ctx.get === 'function' ? ctx.get('pluginManager') : undefined;
-      const usable = pluginConfig.allow.filter(allowedBundleName);
+      const usable = managedPlugins.filter(allowedBundleName);
       if (!pluginManager) logError(logger, 'plugin sync skipped: the DSH pluginManager service is unavailable in this profile');
-      else if (usable.length === 0) logError(logger, 'plugin sync skipped: plugins.enabled is true but plugins.allow has no valid third-party bundle names');
+      else if (usable.length === 0 && !pluginConfig.autoInstall) logError(logger, 'plugin sync skipped: plugins.enabled is true but plugins.allow has no valid third-party bundle names');
       else {
         pluginEngine = new PluginSyncEngine({
-          pluginManager, client, allow: usable, state, persist: () => stateStore.save(state), logger, intervalMs, eventDriven: true,
+          pluginManager, client, allow: usable, autoInstall: pluginConfig.autoInstall,
+          state, persist: () => stateStore.save(state), logger, intervalMs, eventDriven: true,
         });
-        logInfo(logger, `plugin sync enabled for ${usable.length} allowlisted bundle(s)`);
+        logInfo(logger, `plugin sync enabled for ${usable.length} bundle(s)${pluginConfig.autoInstall ? ' with remote auto-install' : ''}`);
       }
     }
     let credentialsEngine = null;
@@ -372,7 +451,7 @@ export function apply(ctx, config = {}) {
   async function connectionStatus() {
     const base = {
       product: 'synchub-dsh', serverUrl: current.serverUrl, workspace: current.workspace,
-      entries: current.entries, hasToken: Boolean(current.token),
+      entries: systemEntriesOnly(current.entries), hasToken: Boolean(current.token),
       tokenSource: current.token === process.env[tokenEnv] ? 'env' : current.token ? 'panel' : 'none',
       plugins: current.plugins, credentials: { enabled: current.credentials.enabled },
       folders: current.folders, watch: current.watch,
@@ -405,7 +484,7 @@ export function apply(ctx, config = {}) {
   }
 
   function selectionsFromBody(body = {}) {
-    const entries = body.entries !== undefined ? normalizeEntries(body.entries) : current.entries;
+    const entries = body.entries !== undefined ? systemEntriesOnly(normalizeEntries(body.entries)) : systemEntriesOnly(current.entries);
     const plugins = body.plugins !== undefined ? readPluginConfig(body.plugins) : current.plugins;
     const credentials = body.credentials !== undefined ? normalizeCredentials(body.credentials, current.credentials) : current.credentials;
     const folders = body.folders !== undefined ? normalizeFolders(body.folders, { strict: true }) : current.folders;
@@ -414,7 +493,7 @@ export function apply(ctx, config = {}) {
   }
 
   function hasSyncSelection(selections) {
-    return selections.entries.length > 0 || (selections.plugins.enabled && selections.plugins.allow.length > 0)
+    return effectiveEntriesFor(selections).length > 0 || selections.plugins.enabled
       || selections.credentials.enabled || selections.folders.length > 0;
   }
 
@@ -462,25 +541,48 @@ export function apply(ctx, config = {}) {
   }
 
   async function catalogHandler() {
-    const entries = [];
-    const seenEntries = new Set();
     const configuration = typeof editor?.configuration === 'function' ? editor.configuration() : [];
+    const owners = entryOwnerMap();
+    const byId = new Map();
     for (const info of configuration) {
       const id = info?.entry?.options?.id;
-      if (!id || id === selfEntryId || seenEntries.has(id)) continue;
+      if (id) byId.set(id, info);
+    }
+    const systemMap = new Map();
+    for (const id of SYSTEM_ENTRY_IDS) {
+      systemMap.set(id, { id, label: ENTRY_LABELS[id] || id, selected: current.entries.includes(id) });
+    }
+    for (const info of configuration) {
+      const id = info?.entry?.options?.id;
+      const owner = owners[id];
+      if (!id || id === selfEntryId || systemMap.has(id) || !isOfficialOwner(owner)) continue;
       let present = false;
-      try { present = readLocalEntryState(info)?.present === true; } catch { /* keep selected entries visible */ }
-      const selected = current.entries.includes(id);
-      if (!present && !selected) continue;
-      seenEntries.add(id);
-      entries.push({ id, label: ENTRY_LABELS[id] || id, selected });
+      try { present = readLocalEntryState(info)?.present === true; } catch { /* ignore */ }
+      if (!present && !current.entries.includes(id)) continue;
+      systemMap.set(id, { id, label: ENTRY_LABELS[id] || id, selected: current.entries.includes(id) });
     }
     for (const id of current.entries) {
-      if (seenEntries.has(id)) continue;
-      seenEntries.add(id);
-      entries.push({ id, label: ENTRY_LABELS[id] || id, selected: true });
+      if (!systemMap.has(id)) systemMap.set(id, { id, label: ENTRY_LABELS[id] || id, selected: true });
     }
-    entries.sort((a, b) => Number(b.selected) - Number(a.selected) || a.label.localeCompare(b.label, 'zh-CN'));
+    const entries = [...systemMap.values()].sort((a, b) =>
+      Number(b.selected) - Number(a.selected)
+      || (SYSTEM_ENTRY_IDS.indexOf(a.id) + 1 || 999) - (SYSTEM_ENTRY_IDS.indexOf(b.id) + 1 || 999)
+      || a.label.localeCompare(b.label, 'zh-CN'));
+
+    // Config overrides owned by third-party plugins are presented inside their
+    // plugin row and included automatically whenever that plugin is selected.
+    const pluginConfigs = new Map();
+    for (const info of configuration) {
+      const id = info?.entry?.options?.id;
+      const owner = owners[id];
+      if (!id || id === selfEntryId || !owner || isOfficialOwner(owner)) continue;
+      let present = false;
+      try { present = readLocalEntryState(info)?.present === true; } catch { /* ignore */ }
+      if (!present) continue;
+      if (!pluginConfigs.has(owner)) pluginConfigs.set(owner, []);
+      pluginConfigs.get(owner).push({ id, label: ENTRY_LABELS[id] || id });
+    }
+    const autoInstall = current.plugins.autoInstall !== false;
 
     const plugins = [];
     const pluginManager = typeof ctx.get === 'function' ? ctx.get('pluginManager') : undefined;
@@ -492,14 +594,15 @@ export function apply(ctx, config = {}) {
           if (!allowedBundleName(bundle.name) || !isPortableSource(bundle.source)) continue;
           plugins.push({
             name: bundle.name, version: bundle.version || '', description: bundle.description || '',
-            selected: current.plugins.allow.includes(bundle.name),
+            selected: current.plugins.enabled === true && (autoInstall || current.plugins.allow.includes(bundle.name)),
+            configs: pluginConfigs.get(bundle.name) || [],
           });
         }
       } catch (error) { logError(logger, `plugin catalog unavailable: ${error?.message ?? error}`); }
     }
     for (const name of current.plugins.allow) {
       if (!plugins.some(item => item.name === name)) {
-        plugins.push({ name, version: '', description: '', selected: true });
+        plugins.push({ name, version: '', description: '', selected: true, configs: pluginConfigs.get(name) || [] });
       }
     }
     plugins.sort((a, b) => Number(b.selected) - Number(a.selected) || a.name.localeCompare(b.name));
@@ -509,7 +612,7 @@ export function apply(ctx, config = {}) {
       ? (path.isAbsolute(current.credentials.path) ? current.credentials.path : path.resolve(dshHome, current.credentials.path))
       : path.join(dshHome, '.credentials.yaml');
     return {
-      entries, plugins,
+      entries, plugins, autoInstall,
       credentials: { selected: current.credentials.enabled, passphraseSet: Boolean(process.env[passphraseEnv]), passphraseEnv, path: credentialsPath },
       folders: current.folders.map(folder => ({ ...folder })),
       watch: current.watch,

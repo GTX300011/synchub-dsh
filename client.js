@@ -36,6 +36,10 @@ window.__ModuleLoader__.load({
       .synchub-check span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
       .synchub-check code { margin-left:auto; font-family:ui-monospace, SFMono-Regular, Consolas, monospace; font-size:10px; opacity:.55; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
       .synchub-check-wide { width:100%; }
+      .synchub-plugin-grid { align-items:start; }
+      .synchub-plugin-item { display:flex; flex-direction:column; gap:4px; min-width:0; }
+      .synchub-plugin-configs { display:flex; align-items:center; gap:5px; flex-wrap:wrap; padding:0 6px; font-size:10px; opacity:.62; }
+      .synchub-plugin-configs code { padding:1px 5px; border-radius:5px; background:rgba(127,127,127,.1); font-family:ui-monospace, SFMono-Regular, Consolas, monospace; font-size:9.5px; }
       .synchub-warn { color:#b87910 !important; opacity:.9 !important; }
       .synchub-folder-list { display:flex; flex-direction:column; gap:5px; }
       .synchub-folder-row { display:flex; align-items:center; gap:8px; padding:5px 8px; border:1px solid rgba(127,127,127,.18); border-radius:8px; background:rgba(127,127,127,.035); }
@@ -204,7 +208,7 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = useState(null);
       const [pasteText, setPasteText] = useState('');
       const [form, setForm] = useState({
-        serverUrl: '', workspace: '', token: '', entries: [], plugins: [], credentials: false, folders: [], watch: true,
+        serverUrl: '', workspace: '', token: '', entries: [], plugins: [], pluginsAutoInstall: true, credentials: false, folders: [], watch: true,
       });
       const [catalog, setCatalog] = useState({ entries: [], plugins: [], credentials: {}, folders: [], watch: true });
       const [folderInput, setFolderInput] = useState('');
@@ -221,6 +225,7 @@ window.__ModuleLoader__.load({
             workspace: result.workspace || current.workspace,
             entries: Array.isArray(result.entries) ? result.entries : current.entries,
             plugins: Array.isArray(result.plugins?.allow) ? result.plugins.allow : current.plugins,
+            pluginsAutoInstall: result.plugins?.autoInstall !== false,
             credentials: result.credentials?.enabled === true,
             folders: Array.isArray(result.folders) ? result.folders : current.folders,
             watch: result.watch !== false,
@@ -262,9 +267,15 @@ window.__ModuleLoader__.load({
         } catch (caught) { setNotice({ type: 'err', text: `选择文件夹失败：${caught.message}` }); }
       }
       function selectionPayload() {
+        const catalogPluginNames = (Array.isArray(catalog.plugins) ? catalog.plugins : [])
+          .map(plugin => plugin?.name).filter(name => typeof name === 'string' && name);
         return {
           entries: form.entries,
-          plugins: { enabled: form.plugins.length > 0, allow: form.plugins },
+          plugins: {
+            enabled: form.pluginsAutoInstall || form.plugins.length > 0,
+            allow: form.pluginsAutoInstall ? [...new Set([...form.plugins, ...catalogPluginNames])] : form.plugins,
+            autoInstall: form.pluginsAutoInstall,
+          },
           credentials: { enabled: form.credentials },
           folders: form.folders.map(folder => ({ name: folder.name, path: folder.path })),
           watch: form.watch,
@@ -339,7 +350,7 @@ window.__ModuleLoader__.load({
               h('input', { id: 'synchub-workspace', value: form.workspace, placeholder: 'DSH', spellCheck: false, autoComplete: 'off', onChange: event => update('workspace', event.target.value), disabled: Boolean(busy) })),
           ),
           h('div', { className: 'synchub-field' },
-            h('label', null, '配置项'),
+            h('label', null, '系统配置'),
             h('div', { className: 'synchub-check-grid' },
               entryOptions.map(option => h('label', { key: option.id, className: 'synchub-check', title: option.id },
                 h('input', { type: 'checkbox', checked: form.entries.includes(option.id), onChange: event => toggleSelection('entries', option.id, event.target.checked), disabled: Boolean(busy) }),
@@ -347,12 +358,39 @@ window.__ModuleLoader__.load({
                 option.label && option.label !== option.id ? h('code', null, option.id) : null)))),
           h('div', { className: 'synchub-field' },
             h('label', null, '插件'),
+            h('label', {
+              className: 'synchub-check synchub-check-wide',
+              title: '打开后，新设备缺少的第三方可移植插件会根据远端 synchub/plugins 清单自动安装',
+            },
+              h('input', {
+                type: 'checkbox', checked: form.pluginsAutoInstall,
+                onChange: event => {
+                  const enabled = event.target.checked;
+                  setForm(current => ({
+                    ...current,
+                    pluginsAutoInstall: enabled,
+                    plugins: enabled || current.plugins.length > 0
+                      ? current.plugins
+                      : (Array.isArray(catalog.plugins) ? catalog.plugins.map(plugin => plugin.name) : []),
+                  }));
+                },
+                disabled: Boolean(busy),
+              }),
+              h('span', null, '允许自动安装远端插件')),
             pluginOptions.length > 0
-              ? h('div', { className: 'synchub-check-grid' },
-                  pluginOptions.map(option => h('label', { key: option.name, className: 'synchub-check', title: option.description || option.name },
-                    h('input', { type: 'checkbox', checked: form.plugins.includes(option.name), onChange: event => toggleSelection('plugins', option.name, event.target.checked), disabled: Boolean(busy) }),
-                    h('span', null, option.name),
-                    option.version ? h('code', null, option.version) : null)))
+              ? h('div', { className: 'synchub-check-grid synchub-plugin-grid' },
+                  pluginOptions.map(option => h('div', { key: option.name, className: 'synchub-plugin-item' },
+                    h('label', { className: 'synchub-check', title: option.description || option.name },
+                      h('input', {
+                        type: 'checkbox',
+                        checked: form.pluginsAutoInstall ? true : form.plugins.includes(option.name),
+                        onChange: event => toggleSelection('plugins', option.name, event.target.checked),
+                        disabled: Boolean(busy) || form.pluginsAutoInstall,
+                      }),
+                      h('span', null, option.name),
+                      option.version ? h('code', null, option.version) : null),
+                    option.configs?.length ? h('div', { className: 'synchub-plugin-configs' },
+                      '包含配置：', option.configs.map(config => h('code', { key: config.id }, config.label || config.id))) : null)))
               : h('div', { className: 'synchub-log-empty' }, '没有可同步的第三方插件')),
           h('div', { className: 'synchub-field' },
             h('label', { htmlFor: 'synchub-credentials' }, '凭据'),

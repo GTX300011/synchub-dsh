@@ -66,7 +66,7 @@ export function buildLocalManifest(bundles, allow) {
   return { text, hash: hashManifest(text), bundles: JSON.parse(text).bundles };
 }
 
-export function parseRemoteManifest(text, allow) {
+export function parseRemoteManifest(text, allow, { allowAny = false } = {}) {
   if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > MAX_MANIFEST_BYTES) {
     return { ok: false, reason: 'plugin manifest is not a bounded UTF-8 string' };
   }
@@ -83,7 +83,7 @@ export function parseRemoteManifest(text, allow) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'invalid plugin bundle entry' };
     const { name, source, enabled } = raw;
     const version = raw.version ?? '';
-    if (!allowedBundleName(name) || !allowed.has(name)) {
+    if (!allowedBundleName(name) || (!allowAny && !allowed.has(name))) {
       return { ok: false, reason: `bundle ${String(name)} is not in this device's plugins.allow list` };
     }
     if (seen.has(name)) return { ok: false, reason: `bundle ${name} is listed twice` };
@@ -105,7 +105,7 @@ export class PluginSyncEngine {
   constructor({
     pluginManager, client, allow, state, persist = () => {}, logger = console,
     intervalMs = 2000, mutationIdFactory = randomUUID, now = () => Date.now(),
-    key = PLUGIN_SYNC_KEY, eventDriven = false,
+    key = PLUGIN_SYNC_KEY, eventDriven = false, autoInstall = false,
   }) {
     if (!pluginManager) throw new Error('PluginSyncEngine needs the DSH pluginManager service');
     if (!client) throw new Error('PluginSyncEngine needs a SyncHub client');
@@ -113,7 +113,8 @@ export class PluginSyncEngine {
     this.client = client;
     this.allow = [...new Set((Array.isArray(allow) ? allow : [])
       .filter(name => typeof name === 'string' && name.trim().length > 0).map(name => name.trim()))];
-    if (this.allow.length === 0) throw new Error('PluginSyncEngine needs a non-empty plugins.allow list');
+    this.autoInstall = autoInstall === true;
+    if (this.allow.length === 0 && !this.autoInstall) throw new Error('PluginSyncEngine needs a non-empty plugins.allow list');
     this.state = state;
     if (!state.plugins || typeof state.plugins !== 'object') state.plugins = newPluginState();
     else state.plugins = { ...newPluginState(), ...state.plugins };
@@ -203,11 +204,19 @@ export class PluginSyncEngine {
 
   parseRemote(snapshot) {
     if (!snapshot) return null;
-    const parsed = parseRemoteManifest(snapshot.contentText, this.allow);
+    const parsed = parseRemoteManifest(snapshot.contentText, this.allow, { allowAny: this.autoInstall });
     if (!parsed.ok) {
       const key = `invalid:${snapshot.contentHash}:${parsed.reason}`;
       this.warnOnce(key, `ignoring invalid remote plugin manifest: ${parsed.reason}`);
       return { invalid: true, reason: parsed.reason };
+    }
+    // In auto-install mode the remote manifest may name plugins this device
+    // has never installed. Accept them and extend the managed set so the
+    // subsequent local snapshot/apply steps converge on the same list.
+    if (this.autoInstall) {
+      for (const bundle of parsed.bundles) {
+        if (!this.allow.includes(bundle.name)) this.allow.push(bundle.name);
+      }
     }
     return { ...parsed, revision: Number(snapshot.revision), contentHash: snapshot.contentHash };
   }
