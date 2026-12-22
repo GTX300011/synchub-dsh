@@ -3,7 +3,7 @@
 # are configured and the device-token environment variable is present.
 - insert:
     - id: synchub-dsh
-      name: '@synchub/dsh'
+      name: 'synchub-dsh'
       config:
         serverUrl: ''
         workspace: ''

@@ -1,5 +1,5 @@
 {
-  "name": "@synchub/dsh",
+  "name": "synchub-dsh",
   "version": "0.7.2",
   "description": "DeepSeek Harness Host bundle: sync profile settings, plugins, credentials and selected folders with SyncHub over WebSocket.",
   "type": "module",

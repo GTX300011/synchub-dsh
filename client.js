@@ -1,7 +1,7 @@
 /* DSH Client settings section for SyncHub. Plain browser module; React is
    provided by the DSH module loader (no bundled React). */
 window.__ModuleLoader__.load({
-  id: '@synchub/dsh',
+  id: 'synchub-dsh',
   factory(require) {
     const React = require('react');
     const h = React.createElement;

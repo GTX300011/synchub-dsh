@@ -7,7 +7,7 @@ import { SyncHubError } from './client.mjs';
 
 export const PLUGIN_SYNC_KEY = 'synchub/plugins';
 export const PLUGIN_MANIFEST_VERSION = 1;
-export const SELF_BUNDLE_NAME = '@synchub/dsh';
+export const SELF_BUNDLE_NAME = 'synchub-dsh';
 
 const NAME_RE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i;
 const MAX_BUNDLES = 200;

@@ -26,7 +26,7 @@ The bundle is a normal DSH profile bundle and has no runtime dependencies.
 Once published:
 
 ```text
-plugin_manager install_bundle target="@synchub/dsh"
+plugin_manager install_bundle target="synchub-dsh"
 ```
 
 or use DSH's Plugins → Add plugin / install entry with the package name.
@@ -48,7 +48,7 @@ Restart or reload DSH if the plugin manager asks for it. After installation open
 3. Enter the server URL, workspace, and device token (or paste the connection config copied from the admin console).
 4. Check the items to sync:
    - **Config entries** — checkbox list from the current profile's DSH overrides
-   - **Plugins** — installed, portable third-party plugins (official `@deepseek-ai/*`, `@synchub/dsh`, and `file:`/`link:` packages are excluded)
+   - **Plugins** — installed, portable third-party plugins (official `@deepseek-ai/*`, `synchub-dsh`, and `file:`/`link:` packages are excluded)
    - **Credentials** — `.credentials.yaml` end-to-end encrypted; requires `SYNCHUB_CREDENTIALS_PASSPHRASE` on every device
    - **Folders** — add an absolute folder path or use the directory picker
    - **Local change monitor** — watches `package.json`, `cordis.patch.yml`, credentials and selected folders
