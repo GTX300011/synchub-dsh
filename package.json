@@ -5,7 +5,7 @@
   "type": "module",
   "main": "index.mjs",
   "bin": {
-    "synchub-dsh-connect": "./connect-cli.mjs"
+    "synchub-dsh-connect": "connect-cli.mjs"
   },
   "exports": {
     ".": "./index.mjs",
