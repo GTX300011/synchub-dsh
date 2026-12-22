@@ -50,12 +50,12 @@ Restart or reload DSH if the plugin manager asks for it. After installation open
    - **System config** — DSH official `@deepseek-ai/*` settings (default model, chat UI, settings, account/onboarding, agent presets, custom providers, computer use); always available even with no third-party plugins configured
    - **Plugins** — installed portable third-party plugins. Each plugin also carries its own config override (for example `opencode-go` belongs to `dsh-opencode-go`, not to system config); checking a plugin syncs install/version/enabled state plus its config. `@deepseek-ai/*`, `synchub-dsh`, and `file:`/`link:` packages are excluded.
    - **允许自动安装远端插件** (`plugins.autoInstall`, default on) — while on, all installed portable third-party plugins are treated as selected and missing portable third-party plugins named by the remote `synchub/plugins` manifest are installed automatically. Turn it off to pick individual plugins; automatic installation still refuses official, self, and local-source packages.
-   - **Credentials** — `.credentials.yaml` end-to-end encrypted; requires `SYNCHUB_CREDENTIALS_PASSPHRASE` on every device
+   - **Credentials** — `.credentials.yaml` end-to-end encrypted. Enter the shared passphrase in the password field shown after checking it; it is stored only in the local panel file (0600), never returned by status/catalog, never logged and never synced. The `SYNCHUB_CREDENTIALS_PASSPHRASE` environment variable also works and takes precedence. Every device must use the same passphrase.
    - **Folders** — add an absolute folder path or use the directory picker
    - **Local change monitor** — watches `package.json`, `cordis.patch.yml`, credentials and selected folders
 5. Click **验证连接** / **保存并连接**.
 
-Sync selections are stored locally in `$DSH_HOME/state/synchub/panel-<profile>.json` (0600); the token is never written to the repository or logs. If a newly auto-installed plugin carries config overrides, those config entries join sync on the next adapter reload/DSH restart.
+Sync selections are stored locally in `$DSH_HOME/state/synchub/panel-<profile>.json` (0600); the token and any saved credential-sync passphrase are never written to the repository, logs, sync items or server. If a newly auto-installed plugin carries config overrides, those config entries join sync on the next adapter reload/DSH restart.
 
 ## Sync behavior
 
@@ -104,6 +104,7 @@ credentials:
   enabled: false
   path: ''
   passphraseEnv: SYNCHUB_CREDENTIALS_PASSPHRASE
+  passphrase: ''
 folders: []
 watch: true
 ```
@@ -114,6 +115,7 @@ watch: true
 
 - The device token is stored only in the local 0600 panel file (or the configured environment variable) and is passed to SyncHub in HTTPS / WebSocket handshake headers; token subprotocol auth avoids URLs.
 - Config entries may contain sensitive values: do not put secrets in synced override entries. Use the encrypted credentials file option for `.credentials.yaml`.
+- Credential sync uses a shared passphrase (environment variable first, otherwise the locally saved panel value). DSH's local `.credentials.yaml` is plain text protected by OS user permissions; the passphrase adds end-to-end encryption for the cloud copy, not encryption at rest on this device. Without a passphrase the credential engine is skipped and existing local credentials are untouched.
 - Folder sync is intentional mirroring; review the selected folder and the exclusion list before enabling it.
 - Auto-install runs third-party plugin code from the remote `synchub/plugins` manifest when `plugins.autoInstall` is on. Only enable it when you trust every device/token that can write the workspace.
 - The server never receives credentials in plaintext when credential sync is used (AES-256-GCM + scrypt envelope).

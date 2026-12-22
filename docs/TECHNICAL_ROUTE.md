@@ -1,6 +1,6 @@
 # DSH 插件同步技术路线（As-Built）
 
-> 版本基线：`synchub-dsh@0.8.0`（本地源码包名仍为 `@synchub/dsh`）
+> 版本基线：`synchub-dsh@0.8.1`（本地源码包名仍为 `@synchub/dsh`）
 > 更新：2026-12-22
 > 目标：让 DSH 的“系统配置 + 插件安装/启用状态 + 插件配置”像 VS Code Settings Sync 一样跨设备同步；新设备能按远端插件清单自动补齐插件。
 
@@ -17,7 +17,7 @@
 | 系统配置 | DSH 官方 `@deepseek-ai/*` 的配置 override | 默认模型、对话界面、设置页面、账号与引导、Agent 预设、自定义模型提供方、电脑操作等 |
 | 插件状态 | 已安装、`availability=profile`、可移植来源的第三方 bundle | 安装/卸载、版本、启用/停用 |
 | 插件配置 | 归属于第三方插件的 `cordis.patch` override | 例如 `opencode-go` 归到 `dsh-opencode-go`，不再放在系统配置区 |
-| 凭据（可选） | `.credentials.yaml` 端到端加密后同步 | 需要各设备设置同一个 `SYNCHUB_CREDENTIALS_PASSPHRASE` |
+| 凭据（可选） | `.credentials.yaml` 端到端加密后同步 | 需要各设备设置同一个共享口令；可在 SyncHub 设置页输入并仅保存本机，或由 `SYNCHUB_CREDENTIALS_PASSPHRASE` 环境变量提供（环境变量优先） |
 | 自定义文件夹（可选） | 用户选择的目录，按整目录快照同步 | 有文件数/大小限制、排除名单、整快照冲突保护 |
 
 ### 1.2 明确不承诺的内容
@@ -274,9 +274,11 @@ B 的配置同步条目：没有本地 override 的插件配置 → 采用远端
 ### 6.1 凭据
 
 - `.credentials.yaml` 先用共享口令做端到端加密（scrypt + AES-256-GCM）再上传 `synchub/credentials`；服务端只见密文。
-- 口令来自 `SYNCHUB_CREDENTIALS_PASSPHRASE`；每台设备必须相同；缺失/错误只阻塞该条目，不覆盖本地文件。
+- 口令来源优先级：`credentials.passphraseEnv` 指向的环境变量（默认 `SYNCHUB_CREDENTIALS_PASSPHRASE`）> Settings → SyncHub 的密码输入框保存的本地口令。两者都没有时显示「未设置加密口令」并跳过凭据同步。
+- 面板口令只保存在本机 `panel-<profile>.json`（0600）的 `credentials.passphrase`；不会出现在 status/catalog 响应（只返回 `passphraseSet`/`passphraseSource`）、不会写日志、不会进入同步或云端。勾选凭据后可在面板输入、替换；有「清除」按钮保存后清除本机保存值。
+- 每台设备必须使用相同口令；缺失/错误只阻塞该条目，不覆盖本地文件。口令和 `.credentials.yaml` 都在本机明文存储（文件权限/OS 用户隔离）；SDK 的加密只保护云端传输与服务端存储。
 - 冲突/删除/损坏密文均不会覆盖本地凭据；需要管理台解决。
-- 当前这台设备未开启凭据同步（口令环境变量未设置），目前没有做凭据实机验收。
+- 当前开发机凭据同步仍为关闭状态；面板口令输入/本机保存已实现并通过单测与实机 UI 验证，凭据端到端实机同步尚未开启验收。
 
 ### 6.2 自定义文件夹
 
@@ -323,12 +325,12 @@ B 的配置同步条目：没有本地 override 的插件配置 → 采用远端
 | 渠道 | 状态 |
 |---|---|
 | SyncHub 源码仓库（私有） | `adapters/dsh` 为适配器源码；服务端私有 |
-| 公开 GitHub 仓库 | `GTX300011/synchub-dsh`，只包含适配器；tag `v0.8.0` 对应提交 `a649222`；MIT License |
-| npm | 公开包 `synchub-dsh@0.8.0`（未 scope；`@synchub` scope 不在当前 npm 账号下） |
-| GitHub Release | `v0.8.0` 已发布，说明含 npm/下载链接；`.tgz` 二进制附件因自动化文件选择限制尚未作为 Release asset 上传 |
+| 公开 GitHub 仓库 | `GTX300011/synchub-dsh`，只包含适配器；tag `v0.8.1` 对应最新公开提交；MIT License |
+| npm | 公开包 `synchub-dsh@0.8.1`（未 scope；`@synchub` scope 不在当前 npm 账号下） |
+| GitHub Release | `v0.8.0` 已发布，说明含 npm/下载链接；`.tgz` 二进制附件因自动化文件选择限制尚未作为 Release asset 上传。`v0.8.1` 需同步创建 Release 并替换下载链接 |
 
 - 公开仓库的包名是 `synchub-dsh`；SyncHub 源码里的开发包名仍是 `@synchub/dsh`。同步到公开仓库时需要同步修正：`package.json`、`cordis.patch.yml` 的 name、`client.js` 模块 id、`SELF_BUNDLE_NAME`，并去掉生产域名/本机路径。
-- 本机已从 link 本地版切换到 npm `synchub-dsh@0.8.0` 并验证在线；开发源码仍需通过同步脚本/手工复制到公开仓库，尚未做自动发布流水线。
+- 本机已从 link 本地版切换到 npm `synchub-dsh` 并验证在线；开发源码仍需通过同步脚本/手工复制到公开仓库，尚未做自动发布流水线。
 - npm 发布需要安全密钥/2FA：`npm publish --registry=https://registry.npmjs.org/ --auth-type=web`；首次发布会先出现 `0.0.0-stage` 占位，处理完成后才变为正式版本。
 
 ---
@@ -337,7 +339,7 @@ B 的配置同步条目：没有本地 override 的插件配置 → 采用远端
 
 ### 8.1 已验证（本机实机）
 
-- 适配器单测：33 项通过（sync/plugins/secrets/control/panel/client/payload/log/folders/watch）。
+- 适配器单测：35 项通过（sync/plugins/secrets/control/panel/client/payload/log/folders/watch/credentials-settings）。
 - 系统配置 7 项与插件 4 项（后增至 5 项含 `dsh-hot-reloader`）分类正确；`opencode-go` 归入 `dsh-opencode-go`。
 - `autoInstall=true` 设置可保存、面板可显示；插件复选框随自动安装开关联动。
 - `dsh-opencode-go` 配置 `opencode-go` 在插件选中时仍能正常同步；服务端现存 live key 未丢失。
@@ -345,6 +347,7 @@ B 的配置同步条目：没有本地 override 的插件配置 → 采用远端
 - 同步日志落盘、重载插件与服务器自动部署重启后日志保留。
 - 文件夹同步与本地监测曾用临时目录做过端到端验证（新增/修改文件发布、watcher 触发、远端 revision 前进），临时文件夹已清理。
 - 公开仓库、npm 0.8.0 发布、本机切换到 npm 包均已验证。
+- 凭据口令面板输入：本地保存、留空保持、清除、环境变量优先、不上传且不出现在 API 响应中，已通过单测；UI 输入框与警告提示已实机验证。
 - Windows 上 `fs.watch` 崩溃、改用 stat 监测的结论来自实机复现。
 
 ### 8.2 仅单测覆盖
@@ -366,7 +369,7 @@ B 的配置同步条目：没有本地 override 的插件配置 → 采用远端
 9. **`dsh-hot-reloader` 自动纳入**：切换 npm 后本机已有 5 个可移植插件，autoInstall 默认把 `dsh-hot-reloader` 也纳入；这是按设计行为，但是否希望默认同步所有已安装插件需产品确认。
 10. **npm scope/包名**：`@synchub/dsh` 不在当前 npm 账号，公开包为 `synchub-dsh`；源码开发包名仍是 `@synchub/dsh`，存在双命名和同步漂移风险。
 11. **DSH 版本兼容**：`engines.dsh` 写的是 `>=0.3.0-rc.4 <0.4.0`；后续 DSH 若调整 `pluginManager`/`configEditor`/`cordis.patch` API，需要重新验收。
-12. **凭据同步当前未启用**：本机未设置口令环境变量；加密/冲突单测通过，但端到端实机验证尚未覆盖。
+12. **凭据同步当前未启用**：开发机未开启凭据同步；加密/冲突单测通过，但端到端实机验证尚未覆盖。面板口令保存在本机 panel 文件（0600），本地静态保护与 DSH `.credentials.yaml` 同属“同用户可读”级别；是否需要改用 Windows 凭据管理器/DPAPI 或系统钥匙串尚未决定。
 13. **日志噪音**：每次断线（含服务器自动部署重启）都产生一条红色「连接断开」；尚未合并为单条 warning/重连成功提示。
 14. **GitHub Release 二进制附件**：v0.8.0 Release 已发布，但 `.tgz` 未作为 Release asset 上传（自动化文件选择限制）；目前通过 npm tarball 直链提供下载。
 15. **npm 后续发布自动化**：发布依赖安全密钥 WebAuthn 人工确认；尚未建立“推送 tag 自动发布 npm”的 CI。
@@ -402,4 +405,4 @@ B 的配置同步条目：没有本地 override 的插件配置 → 采用远端
 | `client.mjs` | WebSocket RPC 客户端/SDK |
 | `connect.mjs` | 连接校验、授权配置解析、TLS/实例校验 |
 | `control.mjs` | 仅 loopback 的 Host 控制 WebSocket（status/catalog/verify/save/logs/…） |
-| `test/*.test.mjs` | 33 项适配器单测 |
+| `test/*.test.mjs` | 35 项适配器单测 |

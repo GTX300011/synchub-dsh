@@ -1,6 +1,6 @@
 {
   "name": "synchub-dsh",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "DeepSeek Harness Host bundle: sync profile settings, plugins, credentials and selected folders with SyncHub over WebSocket.",
   "type": "module",
   "main": "index.mjs",
@@ -47,6 +47,7 @@
     "sync_log.mjs",
     "watch.mjs",
     "cordis.patch.yml",
+    "docs",
     "README.md",
     "LICENSE"
   ],

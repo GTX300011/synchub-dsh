@@ -36,6 +36,9 @@ window.__ModuleLoader__.load({
       .synchub-check span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
       .synchub-check code { margin-left:auto; font-family:ui-monospace, SFMono-Regular, Consolas, monospace; font-size:10px; opacity:.55; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
       .synchub-check-wide { width:100%; }
+      .synchub-hint { font-size:10px; opacity:.62; font-weight:500; }
+      .synchub-credential-passphrase { display:flex; align-items:center; gap:6px; margin-top:8px; }
+      .synchub-credential-passphrase input { flex:1; min-width:0; }
       .synchub-plugin-grid { align-items:start; }
       .synchub-plugin-item { display:flex; flex-direction:column; gap:4px; min-width:0; }
       .synchub-plugin-configs { display:flex; align-items:center; gap:5px; flex-wrap:wrap; padding:0 6px; font-size:10px; opacity:.62; }
@@ -208,7 +211,7 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = useState(null);
       const [pasteText, setPasteText] = useState('');
       const [form, setForm] = useState({
-        serverUrl: '', workspace: '', token: '', entries: [], plugins: [], pluginsAutoInstall: true, credentials: false, folders: [], watch: true,
+        serverUrl: '', workspace: '', token: '', entries: [], plugins: [], pluginsAutoInstall: true, credentials: false, credentialsPassphrase: '', clearPassphrase: false, folders: [], watch: true,
       });
       const [catalog, setCatalog] = useState({ entries: [], plugins: [], credentials: {}, folders: [], watch: true });
       const [folderInput, setFolderInput] = useState('');
@@ -227,6 +230,7 @@ window.__ModuleLoader__.load({
             plugins: Array.isArray(result.plugins?.allow) ? result.plugins.allow : current.plugins,
             pluginsAutoInstall: result.plugins?.autoInstall !== false,
             credentials: result.credentials?.enabled === true,
+            credentialsPassphrase: '', clearPassphrase: false,
             folders: Array.isArray(result.folders) ? result.folders : current.folders,
             watch: result.watch !== false,
             token: '',
@@ -276,7 +280,11 @@ window.__ModuleLoader__.load({
             allow: form.pluginsAutoInstall ? [...new Set([...form.plugins, ...catalogPluginNames])] : form.plugins,
             autoInstall: form.pluginsAutoInstall,
           },
-          credentials: { enabled: form.credentials },
+          credentials: {
+            enabled: form.credentials,
+            ...(form.credentials && form.credentialsPassphrase.length > 0 ? { passphrase: form.credentialsPassphrase } : {}),
+            ...(form.clearPassphrase ? { clearPassphrase: true } : {}),
+          },
           folders: form.folders.map(folder => ({ name: folder.name, path: folder.path })),
           watch: form.watch,
         };
@@ -321,6 +329,8 @@ window.__ModuleLoader__.load({
         ? catalog.entries : form.entries.map(id => ({ id, label: id }));
       const pluginOptions = Array.isArray(catalog.plugins) && catalog.plugins.length
         ? catalog.plugins : form.plugins.map(name => ({ name, version: '', description: '' }));
+      const passphraseSet = Boolean(form.credentialsPassphrase.length > 0 || catalog.credentials?.passphraseSet);
+      const passphraseSource = form.credentialsPassphrase.length > 0 ? 'new' : (catalog.credentials?.passphraseSource || 'none');
 
       return h('div', { className: 'synchub-panel' },
         h('style', null, css),
@@ -397,7 +407,24 @@ window.__ModuleLoader__.load({
             h('label', { className: 'synchub-check synchub-check-wide' },
               h('input', { id: 'synchub-credentials', type: 'checkbox', checked: form.credentials, onChange: event => update('credentials', event.target.checked), disabled: Boolean(busy) }),
               h('span', null, '.credentials.yaml（端到端加密）'),
-              !catalog.credentials?.passphraseSet ? h('code', { className: 'synchub-warn' }, '未设置口令环境变量') : null)),
+              !passphraseSet ? h('code', { className: 'synchub-warn' }, '未设置加密口令')
+                : passphraseSource === 'env' ? h('code', { className: 'synchub-hint' }, '口令来自环境变量') : null),
+            form.credentials ? h('div', { className: 'synchub-credential-passphrase' },
+              h('input', {
+                id: 'synchub-credentials-passphrase', type: 'password', value: form.credentialsPassphrase,
+                placeholder: passphraseSource === 'env' ? '已由环境变量提供；这里留空即可'
+                  : passphraseSource === 'panel' ? '已保存在本机；留空保持不变'
+                    : '输入加密口令（仅保存在本机，不上传）',
+                autoComplete: 'new-password', spellCheck: false,
+                onChange: event => setForm(current => ({ ...current, credentialsPassphrase: event.target.value, clearPassphrase: false })),
+                disabled: Boolean(busy),
+              }),
+              catalog.credentials?.passphraseSource === 'panel' && form.credentialsPassphrase.length === 0
+                ? h('button', {
+                    type: 'button', className: 'synchub-log-btn', disabled: Boolean(busy),
+                    onClick: () => setForm(current => ({ ...current, credentialsPassphrase: '', clearPassphrase: true })),
+                  }, form.clearPassphrase ? '保存后清除' : '清除')
+                : null) : null),
           h('div', { className: 'synchub-field' },
             h('label', null, '同步文件夹'),
             form.folders.length > 0 ? h('div', { className: 'synchub-folder-list' },

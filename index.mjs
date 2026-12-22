@@ -92,7 +92,34 @@ function normalizeCredentials(raw, fallback) {
   const passphraseEnv = typeof source.passphraseEnv === 'string' && source.passphraseEnv.trim()
     ? source.passphraseEnv.trim()
     : (typeof base.passphraseEnv === 'string' && base.passphraseEnv.trim() ? base.passphraseEnv.trim() : 'SYNCHUB_CREDENTIALS_PASSPHRASE');
-  return { enabled: source.enabled === true, path: pathValue, passphraseEnv };
+  // The passphrase may come from the process environment (preferred) or from
+  // the local settings panel. It is never returned by status/catalog and never
+  // synced; only a boolean "is set" leaves the host. An empty passphrase from
+  // the UI means "keep the existing one"; null/clearPassphrase clears it.
+  let passphrase = typeof base.passphrase === 'string' ? base.passphrase : '';
+  if (Object.prototype.hasOwnProperty.call(source, 'passphrase')) {
+    if (source.passphrase === null) passphrase = '';
+    else if (typeof source.passphrase === 'string' && source.passphrase.length > 0) passphrase = source.passphrase;
+  }
+  if (source.clearPassphrase === true && !(typeof source.passphrase === 'string' && source.passphrase.length > 0)) passphrase = '';
+  return { enabled: source.enabled === true, path: pathValue, passphraseEnv, passphrase };
+}
+
+function passphraseAvailability(credentials) {
+  const envName = credentials?.passphraseEnv || 'SYNCHUB_CREDENTIALS_PASSPHRASE';
+  if (process.env[envName]) return { passphraseSet: true, passphraseSource: 'env', passphraseEnv: envName };
+  if (typeof credentials?.passphrase === 'string' && credentials.passphrase.length > 0) {
+    return { passphraseSet: true, passphraseSource: 'panel', passphraseEnv: envName };
+  }
+  return { passphraseSet: false, passphraseSource: 'none', passphraseEnv: envName };
+}
+
+function publicCredentials(credentials) {
+  return {
+    enabled: credentials?.enabled === true,
+    path: typeof credentials?.path === 'string' ? credentials.path : '',
+    ...passphraseAvailability(credentials),
+  };
 }
 
 function sanitizeFolderName(value, fallback) {
@@ -335,18 +362,20 @@ export function apply(ctx, config = {}) {
     if (credentialsConfig) {
       const passphraseEnv = typeof credentialsConfig.passphraseEnv === 'string' && credentialsConfig.passphraseEnv.trim()
         ? credentialsConfig.passphraseEnv.trim() : 'SYNCHUB_CREDENTIALS_PASSPHRASE';
-      const passphrase = process.env[passphraseEnv];
+      const envPassphrase = process.env[passphraseEnv];
+      const panelPassphrase = typeof credentialsConfig.passphrase === 'string' ? credentialsConfig.passphrase : '';
+      const passphrase = envPassphrase || panelPassphrase;
       const configuredPath = typeof credentialsConfig.path === 'string' ? credentialsConfig.path.trim() : '';
       credentialsPath = configuredPath
         ? (path.isAbsolute(configuredPath) ? configuredPath : path.resolve(dshHome, configuredPath))
         : path.join(dshHome, '.credentials.yaml');
-      if (!passphrase) logError(logger, `credential sync skipped: set the ${passphraseEnv} environment variable to the shared end-to-end passphrase`);
+      if (!passphrase) logError(logger, `credential sync skipped: enter the shared end-to-end passphrase in Settings → SyncHub or set the ${passphraseEnv} environment variable`);
       else {
         credentialsEngine = new CredentialsSyncEngine({
           client, passphrase, filePath: credentialsPath, state,
           persist: () => stateStore.save(state), logger, intervalMs, eventDriven: true,
         });
-        logInfo(logger, `encrypted credential sync enabled for ${credentialsPath}`);
+        logInfo(logger, `encrypted credential sync enabled for ${credentialsPath} (passphrase source: ${envPassphrase ? 'environment' : 'local panel'})`);
       }
     }
     let folderEngine = null;
@@ -453,7 +482,7 @@ export function apply(ctx, config = {}) {
       product: 'synchub-dsh', serverUrl: current.serverUrl, workspace: current.workspace,
       entries: systemEntriesOnly(current.entries), hasToken: Boolean(current.token),
       tokenSource: current.token === process.env[tokenEnv] ? 'env' : current.token ? 'panel' : 'none',
-      plugins: current.plugins, credentials: { enabled: current.credentials.enabled },
+      plugins: current.plugins, credentials: publicCredentials(current.credentials),
       folders: current.folders, watch: current.watch,
     };
     if (!current.serverUrl || !current.token) return { ...base, connected: false, error: '缺少服务器地址或设备令牌' };
@@ -521,7 +550,7 @@ export function apply(ctx, config = {}) {
     const { verified, saved } = await verifyFromPanel({ ...body, save: false });
     return {
       serverUrl: saved.serverUrl, workspace: saved.workspace,
-      entries: saved.entries, plugins: saved.plugins, credentials: saved.credentials, folders: saved.folders, watch: saved.watch,
+      entries: saved.entries, plugins: saved.plugins, credentials: publicCredentials(saved.credentials), folders: saved.folders, watch: saved.watch,
       instance: verified.instance, device: verified.device, checksum: verified.checksum,
     };
   }
@@ -535,7 +564,7 @@ export function apply(ctx, config = {}) {
     applyRuntime(next, true);
     return {
       serverUrl: next.serverUrl, workspace: next.workspace, entries: next.entries,
-      plugins: next.plugins, credentials: next.credentials, folders: next.folders, watch: next.watch,
+      plugins: next.plugins, credentials: publicCredentials(next.credentials), folders: next.folders, watch: next.watch,
       instance: verified.instance, device: verified.device, connected: true,
     };
   }
@@ -607,13 +636,12 @@ export function apply(ctx, config = {}) {
     }
     plugins.sort((a, b) => Number(b.selected) - Number(a.selected) || a.name.localeCompare(b.name));
 
-    const passphraseEnv = current.credentials.passphraseEnv || 'SYNCHUB_CREDENTIALS_PASSPHRASE';
     const credentialsPath = current.credentials.path
       ? (path.isAbsolute(current.credentials.path) ? current.credentials.path : path.resolve(dshHome, current.credentials.path))
       : path.join(dshHome, '.credentials.yaml');
     return {
       entries, plugins, autoInstall,
-      credentials: { selected: current.credentials.enabled, passphraseSet: Boolean(process.env[passphraseEnv]), passphraseEnv, path: credentialsPath },
+      credentials: { selected: current.credentials.enabled, ...publicCredentials(current.credentials), path: credentialsPath },
       folders: current.folders.map(folder => ({ ...folder })),
       watch: current.watch,
     };
@@ -653,3 +681,4 @@ export {
   connectionChecksum, canonicalJson,
 } from './connect.mjs';
 export { ControlServer } from './control.mjs';
+export { normalizeCredentials, publicCredentials, passphraseAvailability };
