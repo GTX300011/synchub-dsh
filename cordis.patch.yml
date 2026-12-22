@@ -1,0 +1,24 @@
+# SyncHub DSH adapter bundle. The profile override (id: synchub-dsh) supplies
+# serverUrl, workspace and the entries allowlist; nothing is synced until those
+# are configured and the device-token environment variable is present.
+- insert:
+    - id: synchub-dsh
+      name: '@synchub/dsh'
+      config:
+        serverUrl: ''
+        workspace: ''
+        tokenEnv: SYNCHUB_DSH_TOKEN
+        entries: []
+        plugins:
+          enabled: false
+          allow: []
+        credentials:
+          enabled: false
+          path: ''
+          passphraseEnv: SYNCHUB_CREDENTIALS_PASSPHRASE
+        folders: []
+        watch: true
+        panel:
+          enabled: true
+          port: 17891
+        intervalMs: 2000

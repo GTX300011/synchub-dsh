@@ -1,0 +1,73 @@
+{
+  "name": "@synchub/dsh",
+  "version": "0.7.2",
+  "description": "DeepSeek Harness Host bundle: sync profile settings, plugins, credentials and selected folders with SyncHub over WebSocket.",
+  "type": "module",
+  "main": "index.mjs",
+  "bin": {
+    "synchub-dsh-connect": "./connect-cli.mjs"
+  },
+  "exports": {
+    ".": "./index.mjs",
+    "./sync": "./sync.mjs",
+    "./payload": "./payload.mjs",
+    "./client": "./client.js",
+    "./sdk": "./client.mjs",
+    "./connect": "./connect.mjs",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "dsh": ">=0.3.0-rc.4 <0.4.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  },
+  "files": [
+    "index.mjs",
+    "client.js",
+    "client.mjs",
+    "connect-cli.mjs",
+    "connect.mjs",
+    "control.mjs",
+    "folders.mjs",
+    "payload.mjs",
+    "plugins.mjs",
+    "secrets.mjs",
+    "sync.mjs",
+    "sync_log.mjs",
+    "watch.mjs",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "connect": "node connect-cli.mjs"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "synchub",
+    "sync",
+    "websocket"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GTX300011/synchub-dsh.git"
+  },
+  "homepage": "https://github.com/GTX300011/synchub-dsh#readme",
+  "bugs": {
+    "url": "https://github.com/GTX300011/synchub-dsh/issues"
+  },
+  "license": "MIT"
+}

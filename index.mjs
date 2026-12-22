@@ -1,0 +1,552 @@
+// SyncHub DSH Host bundle entry.
+//
+// It runs inside the active DSH profile, reads raw config overrides through
+// ConfigEditor, and applies remote overrides through ConfigEditor.edit().
+// There is no direct YAML rewriting here.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { SyncHubClient } from './client.mjs';
+import { SyncLogStore } from './sync_log.mjs';
+import { parseAuthorizationConfig, verifyConnection } from './connect.mjs';
+import { ControlServer } from './control.mjs';
+import { FolderSyncEngine } from './folders.mjs';
+import { LocalWatcher } from './watch.mjs';
+import { PluginSyncEngine, allowedBundleName, isPortableSource } from './plugins.mjs';
+import { CredentialsSyncEngine } from './secrets.mjs';
+import { PLUGIN_ENTRY_ID, StateStore, SyncEngine, readLocalEntryState } from './sync.mjs';
+
+export const name = 'synchub-dsh';
+export const inject = ['configEditor'];
+
+function logError(logger, message) {
+  try {
+    if (typeof logger?.warn === 'function') logger.warn(`[synchub] ${message}`);
+    else if (typeof logger?.error === 'function') logger.error(`[synchub] ${message}`);
+    else console.error(`[synchub] ${message}`);
+  } catch { /* ignore */ }
+}
+
+function logInfo(logger, message) {
+  try {
+    if (typeof logger?.info === 'function') logger.info(`[synchub] ${message}`);
+    else if (typeof logger?.log === 'function') logger.log(`[synchub] ${message}`);
+    else console.log(`[synchub] ${message}`);
+  } catch { /* ignore */ }
+}
+
+function safeProfileName(name) {
+  return String(name || 'default').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80) || 'default';
+}
+
+function readPluginConfig(raw) {
+  const rawObject = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : { allow: raw };
+  const listed = Array.isArray(rawObject.allow) ? rawObject.allow : [];
+  const allow = [...new Set(listed.filter(name => typeof name === 'string').map(name => name.trim())
+    .filter(name => name.length > 0 && allowedBundleName(name)))];
+  const enabled = rawObject.enabled === undefined ? allow.length > 0 : rawObject.enabled === true;
+  if (!enabled) return { enabled: false, allow: [] };
+  return {
+    enabled: true,
+    allow,
+  };
+}
+
+function normalizeEntries(value) {
+  const list = Array.isArray(value) ? value : String(value ?? '').split(/[,\n]/);
+  return [...new Set(list.map(item => typeof item === 'string' ? item.trim() : '').filter(Boolean))];
+}
+
+const ENTRY_LABELS = {
+  'agent-default-model': '默认模型',
+  'ui-chat': '对话界面',
+  'ui-settings': '设置页面',
+  'ui-settings-account': '账号与引导',
+  'agent-preset-registry': 'Agent 预设',
+  'opencode-go': 'OpenCode Go',
+  'ui-cua': '电脑操作',
+  'llm-pi-ai': '自定义模型提供方',
+};
+
+function normalizeCredentials(raw, fallback) {
+  const base = fallback && typeof fallback === 'object' ? fallback : {};
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : { enabled: raw === true };
+  const pathValue = typeof source.path === 'string' ? source.path.trim() : (typeof base.path === 'string' ? base.path : '');
+  const passphraseEnv = typeof source.passphraseEnv === 'string' && source.passphraseEnv.trim()
+    ? source.passphraseEnv.trim()
+    : (typeof base.passphraseEnv === 'string' && base.passphraseEnv.trim() ? base.passphraseEnv.trim() : 'SYNCHUB_CREDENTIALS_PASSPHRASE');
+  return { enabled: source.enabled === true, path: pathValue, passphraseEnv };
+}
+
+function sanitizeFolderName(value, fallback) {
+  const candidate = typeof value === 'string' && value.trim() ? value.trim() : fallback;
+  const cleaned = String(candidate || '').replace(/[\x00-\x1f<>:"/\\|?*]/g, '_').slice(0, 80);
+  return cleaned && cleaned !== '.' && cleaned !== '..' ? cleaned : 'folder';
+}
+
+function normalizeFolders(raw, { strict = true } = {}) {
+  const list = Array.isArray(raw) ? raw : [];
+  const output = [];
+  const used = new Set();
+  for (const item of list) {
+    const rawPath = typeof item === 'string' ? item : item?.path;
+    if (typeof rawPath !== 'string' || !rawPath.trim()) continue;
+    let resolved;
+    try {
+      resolved = fs.realpathSync(path.resolve(rawPath.trim()));
+      if (!fs.statSync(resolved).isDirectory()) throw new Error('not a directory');
+    } catch (error) {
+      if (strict) throw Object.assign(new Error(`文件夹不可用：${rawPath.trim()} (${error.message})`), { code: 'folder_unavailable' });
+      continue;
+    }
+    if (path.dirname(resolved) === resolved) {
+      if (strict) throw Object.assign(new Error('不能选择磁盘根目录作为同步文件夹'), { code: 'folder_root_forbidden' });
+      continue;
+    }
+    const baseName = path.basename(resolved);
+    if (['state', 'sessions', 'attachments', 'node_modules', 'dsh-runtimes', 'electron-user-data'].includes(baseName)) {
+      if (strict) throw Object.assign(new Error(`不支持同步该目录：${resolved}`), { code: 'folder_forbidden' });
+      continue;
+    }
+    let name = sanitizeFolderName(item?.name, baseName);
+    let unique = name;
+    let suffix = 2;
+    while (used.has(unique)) unique = `${name}-${suffix++}`;
+    used.add(unique);
+    output.push({ name: unique, path: resolved });
+  }
+  return output;
+}
+
+function installedPortablePluginNames(profileDir) {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(profileDir, 'package.json'), 'utf8'));
+    const dependencies = manifest.dependencies && typeof manifest.dependencies === 'object' ? manifest.dependencies : {};
+    return Object.entries(dependencies)
+      .filter(([name, spec]) => allowedBundleName(name) && isPortableSource(String(spec)))
+      .map(([name]) => name);
+  } catch { return []; }
+}
+
+function writePrivateJSON(filePath, value) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+}
+
+export function apply(ctx, config = {}) {
+  const logger = ctx.logger ?? console;
+  const profileContext = typeof ctx.get === 'function' ? ctx.get('profileContext') : undefined;
+  const profileName = profileContext?.name ?? process.env.DSH_PROFILE ?? 'profile';
+  const dshHome = profileContext?.home ?? process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh');
+  const stateDir = path.join(dshHome, 'state', 'synchub');
+  const stateFile = path.join(stateDir, `dsh-${safeProfileName(profileName)}.json`);
+  const panelFile = path.join(stateDir, `panel-${safeProfileName(profileName)}.json`);
+  const tokenEnv = typeof config.tokenEnv === 'string' && config.tokenEnv.trim()
+    ? config.tokenEnv.trim() : 'SYNCHUB_DSH_TOKEN';
+  const intervalMs = Number(config.intervalMs) || 2000;
+  const syncLog = new SyncLogStore({ filePath: path.join(stateDir, `sync-log-${safeProfileName(profileName)}.jsonl`) });
+  const timeoutMs = Math.max(1000, Number(config.timeoutMs) || 15_000);
+  const selfEntryId = ctx.fiber?.entry?.options?.id ?? PLUGIN_ENTRY_ID;
+  const editor = ctx.configEditor ?? ctx.get?.('configEditor');
+  const profileDir = path.join(dshHome, 'profiles', safeProfileName(profileName));
+
+  function readPanelSettings() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(panelFile, 'utf8'));
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch { return {}; }
+  }
+
+  const initialPanel = readPanelSettings();
+  const configSettings = {
+    serverUrl: typeof config.serverUrl === 'string' ? config.serverUrl.trim() : '',
+    workspace: typeof config.workspace === 'string' ? config.workspace.trim() : '',
+    entries: normalizeEntries(config.entries),
+  };
+  const configuredPlugins = readPluginConfig(config.plugins);
+  let defaultPlugins = configuredPlugins;
+  if (!defaultPlugins.enabled && defaultPlugins.allow.length === 0) {
+    const installed = installedPortablePluginNames(profileDir);
+    if (installed.length > 0) defaultPlugins = { enabled: true, allow: installed };
+  }
+  const defaultCredentials = normalizeCredentials(config.credentials, {});
+  let initialFolders = [];
+  try {
+    initialFolders = initialPanel.folders !== undefined
+      ? normalizeFolders(initialPanel.folders, { strict: false })
+      : normalizeFolders(config.folders, { strict: false });
+  } catch { initialFolders = []; }
+  let current = {
+    serverUrl: typeof initialPanel.serverUrl === 'string' ? initialPanel.serverUrl.trim() : configSettings.serverUrl,
+    workspace: typeof initialPanel.workspace === 'string' ? initialPanel.workspace.trim() : configSettings.workspace,
+    entries: Array.isArray(initialPanel.entries) ? normalizeEntries(initialPanel.entries) : configSettings.entries,
+    token: typeof initialPanel.token === 'string' ? initialPanel.token : '',
+    plugins: initialPanel.plugins !== undefined ? readPluginConfig(initialPanel.plugins) : defaultPlugins,
+    credentials: initialPanel.credentials !== undefined
+      ? normalizeCredentials(initialPanel.credentials, defaultCredentials) : defaultCredentials,
+    folders: initialFolders,
+    watch: initialPanel.watch !== false,
+  };
+  if (!current.token) current.token = process.env[tokenEnv] || '';
+
+  let stack = null;
+  function stopStack() {
+    if (!stack) return;
+    const old = stack;
+    stack = null;
+    old.engine.stop();
+    old.pluginEngine?.stop();
+    old.credentialsEngine?.stop();
+    old.folderEngine?.stop();
+    old.watcher?.stop();
+    old.stopDriver?.();
+    old.client?.close();
+  }
+
+  function startStack(settings) {
+    if (!editor) return null;
+    const pluginConfig = readPluginConfig(settings.plugins);
+    const hasWork = (settings.entries?.length || 0) > 0 || (pluginConfig.enabled && pluginConfig.allow.length > 0)
+      || settings.credentials?.enabled === true || (settings.folders?.length || 0) > 0;
+    if (!settings.serverUrl || !settings.workspace || !hasWork) {
+      logError(logger, 'not started: configure serverUrl, workspace and at least one sync item');
+      return null;
+    }
+    if (!settings.token) {
+      logError(logger, `not started: set the ${tokenEnv} environment variable or save a token in the SyncHub settings panel`);
+      return null;
+    }
+    let stateStore;
+    let state;
+    try {
+      stateStore = new StateStore({ filePath: stateFile, identity: {
+        serverUrl: settings.serverUrl, workspace: settings.workspace, profile: profileName,
+      } });
+      state = stateStore.load();
+    } catch (error) {
+      logError(logger, `not started: ${error.message}`);
+      return null;
+    }
+    const client = new SyncHubClient({
+      serverUrl: settings.serverUrl, token: settings.token, workspace: settings.workspace, timeoutMs, syncLog,
+    });
+    const engine = new SyncEngine({
+      client, editor, entries: settings.entries, stateStore, state, selfEntryId, logger, intervalMs, eventDriven: true, syncLog,
+    });
+    let pluginEngine = null;
+    if (pluginConfig.enabled) {
+      const pluginManager = typeof ctx.get === 'function' ? ctx.get('pluginManager') : undefined;
+      const usable = pluginConfig.allow.filter(allowedBundleName);
+      if (!pluginManager) logError(logger, 'plugin sync skipped: the DSH pluginManager service is unavailable in this profile');
+      else if (usable.length === 0) logError(logger, 'plugin sync skipped: plugins.enabled is true but plugins.allow has no valid third-party bundle names');
+      else {
+        pluginEngine = new PluginSyncEngine({
+          pluginManager, client, allow: usable, state, persist: () => stateStore.save(state), logger, intervalMs, eventDriven: true,
+        });
+        logInfo(logger, `plugin sync enabled for ${usable.length} allowlisted bundle(s)`);
+      }
+    }
+    let credentialsEngine = null;
+    const credentialsConfig = settings.credentials && typeof settings.credentials === 'object' && settings.credentials.enabled === true
+      ? settings.credentials : null;
+    let credentialsPath = '';
+    if (credentialsConfig) {
+      const passphraseEnv = typeof credentialsConfig.passphraseEnv === 'string' && credentialsConfig.passphraseEnv.trim()
+        ? credentialsConfig.passphraseEnv.trim() : 'SYNCHUB_CREDENTIALS_PASSPHRASE';
+      const passphrase = process.env[passphraseEnv];
+      const configuredPath = typeof credentialsConfig.path === 'string' ? credentialsConfig.path.trim() : '';
+      credentialsPath = configuredPath
+        ? (path.isAbsolute(configuredPath) ? configuredPath : path.resolve(dshHome, configuredPath))
+        : path.join(dshHome, '.credentials.yaml');
+      if (!passphrase) logError(logger, `credential sync skipped: set the ${passphraseEnv} environment variable to the shared end-to-end passphrase`);
+      else {
+        credentialsEngine = new CredentialsSyncEngine({
+          client, passphrase, filePath: credentialsPath, state,
+          persist: () => stateStore.save(state), logger, intervalMs, eventDriven: true,
+        });
+        logInfo(logger, `encrypted credential sync enabled for ${credentialsPath}`);
+      }
+    }
+    let folderEngine = null;
+    if (Array.isArray(settings.folders) && settings.folders.length > 0) {
+      folderEngine = new FolderSyncEngine({
+        client, folders: settings.folders, state, persist: () => stateStore.save(state), logger, syncLog,
+      });
+      logInfo(logger, `folder sync enabled for ${settings.folders.length} folder(s)`);
+    }
+    engine.start();
+    pluginEngine?.start();
+    credentialsEngine?.start();
+    folderEngine?.start();
+    const engines = [
+      ['config', engine], ['plugins', pluginEngine], ['credentials', credentialsEngine], ['folders', folderEngine],
+    ].filter(([, item]) => Boolean(item));
+    let stopped = false;
+    let syncing = false;
+    let syncAgain = false;
+    let startupNotified = false;
+    const runSync = reason => {
+      if (stopped) return;
+      if (syncing) { syncAgain = true; return; }
+      syncing = true;
+      // FNS-style startup notice only: reconnect/event-driven runs update the
+      // log silently so auto-deploys and bursts cannot stack toasts.
+      const notify = reason === 'ready' && !startupNotified;
+      if (notify) startupNotified = true;
+      const run = syncLog.startRun({ reason, notify });
+      (async () => {
+        let failures = 0;
+        do {
+          syncAgain = false;
+          for (const [label, item] of engines) {
+            try { await item.tick(); } catch (error) {
+              if (stopped) break;
+              failures += 1;
+              logError(logger, `${label} sync tick failed after ${reason}: ${error?.message ?? String(error)}`);
+              const errorCategory = label === 'plugins' ? 'plugins' : label === 'credentials' ? 'credentials' : label === 'folders' ? 'folders' : 'config';
+              const errorLabel = label === 'plugins' ? '插件' : label === 'credentials' ? '凭据' : label === 'folders' ? '文件夹' : '配置';
+              syncLog.record({
+                type: 'error', category: errorCategory, action: `${errorLabel}同步失败`,
+                status: 'error', message: error?.message ?? String(error),
+              });
+            }
+          }
+        } while (syncAgain && !stopped);
+        if (!stopped) syncLog.finishRun({ failures, reason });
+        else syncLog.activeRun = null;
+      })().finally(() => {
+        syncing = false;
+        if (syncAgain && !stopped) runSync('queued');
+      });
+    };
+    const stopEvents = client.onEvent(event => {
+      if (event?.type === 'ready') runSync('ready');
+      else if (event?.type === 'change' || event?.type === 'conflict' || event?.type === 'conflict_resolved') runSync(event.type);
+    });
+    const stopStatus = client.onStatus(status => {
+      if (status.state === 'fatal') {
+        logError(logger, `sync connection stopped: ${status.error?.message ?? 'authentication failed'}`);
+        syncLog.record({ type: 'error', category: 'connection', action: '连接已停止', status: 'error', message: status.error?.message ?? 'authentication failed' });
+      }
+      else if (status.state === 'ready') logInfo(logger, `WebSocket sync connected${status.reconnected ? ' again' : ''}`);
+      else if (status.state === 'disconnected') syncLog.record({ type: 'info', category: 'connection', action: '连接断开', status: 'error', message: '正在自动重连…' });
+    });
+    const stopDriver = () => {
+      stopped = true;
+      stopEvents();
+      stopStatus();
+    };
+    let watcher = null;
+    if (settings.watch !== false) {
+      const targets = [
+        { kind: 'file', path: path.join(profileDir, 'package.json') },
+        { kind: 'file', path: path.join(profileDir, 'cordis.patch.yml') },
+      ];
+      if (credentialsEngine && credentialsPath) targets.push({ kind: 'file', path: credentialsPath });
+      for (const folder of settings.folders ?? []) targets.push({ kind: 'directory', path: folder.path });
+      watcher = new LocalWatcher({ targets, debounceMs: 800, onChange: () => runSync('local'), logger });
+      watcher.start();
+    }
+    client.connect().catch(error => logError(logger, `WebSocket connection failed [${error?.code ?? 'network_error'}]: ${error?.message ?? String(error)}`));
+    logInfo(logger, `syncing ${engine.entries.length} allowlisted entr${engine.entries.length === 1 ? 'y' : 'ies'}, ${pluginEngine ? pluginConfig.allow.length : 0} plugin(s), ${folderEngine ? settings.folders.length : 0} folder(s) in workspace ${settings.workspace} over WebSocket`);
+    verifyConnection({ serverUrl: settings.serverUrl, token: settings.token, timeoutMs })
+      .then(result => logInfo(logger, `connected · ${result.instance.name} / ${result.device.name} (${result.device.id}) · ${result.server}`))
+      .catch(error => logError(logger, `connection verification failed [${error?.code ?? 'connection_failed'}]: ${error?.message ?? String(error)}`));
+    return { engine, pluginEngine, credentialsEngine, folderEngine, watcher, client, stopDriver };
+  }
+
+  function applyRuntime(settings, save) {
+    stopStack();
+    current = settings;
+    if (save) {
+      try { writePrivateJSON(panelFile, settings); } catch (error) { logError(logger, `cannot save panel settings: ${error.message}`); }
+    }
+    stack = startStack(settings);
+  }
+
+  applyRuntime(current, false);
+
+  async function connectionStatus() {
+    const base = {
+      product: 'synchub-dsh', serverUrl: current.serverUrl, workspace: current.workspace,
+      entries: current.entries, hasToken: Boolean(current.token),
+      tokenSource: current.token === process.env[tokenEnv] ? 'env' : current.token ? 'panel' : 'none',
+      plugins: current.plugins, credentials: { enabled: current.credentials.enabled },
+      folders: current.folders, watch: current.watch,
+    };
+    if (!current.serverUrl || !current.token) return { ...base, connected: false, error: '缺少服务器地址或设备令牌' };
+    try {
+      const verified = await verifyConnection({ serverUrl: current.serverUrl, token: current.token, timeoutMs: Math.min(timeoutMs, 8000) });
+      return { ...base, connected: true, instance: verified.instance, device: verified.device };
+    } catch (error) {
+      return { ...base, connected: false, error: error?.message ?? String(error), errorCode: error?.code ?? 'connection_failed' };
+    }
+  }
+
+  async function resolveCandidate(body = {}) {
+    let serverUrl = current.serverUrl;
+    let token = current.token;
+    let workspace = typeof body.workspace === 'string' ? body.workspace.trim() : current.workspace;
+    let configText;
+    if (typeof body.configText === 'string' && body.configText.trim()) {
+      configText = body.configText.trim();
+      const parsed = parseAuthorizationConfig(configText);
+      serverUrl = parsed.server;
+      token = parsed.token;
+      workspace = parsed.workspace || workspace;
+    } else {
+      if (typeof body.serverUrl === 'string' && body.serverUrl.trim()) serverUrl = body.serverUrl.trim();
+      if (typeof body.token === 'string' && body.token.trim()) token = body.token.trim();
+    }
+    return { serverUrl, token, workspace, configText };
+  }
+
+  function selectionsFromBody(body = {}) {
+    const entries = body.entries !== undefined ? normalizeEntries(body.entries) : current.entries;
+    const plugins = body.plugins !== undefined ? readPluginConfig(body.plugins) : current.plugins;
+    const credentials = body.credentials !== undefined ? normalizeCredentials(body.credentials, current.credentials) : current.credentials;
+    const folders = body.folders !== undefined ? normalizeFolders(body.folders, { strict: true }) : current.folders;
+    const watch = typeof body.watch === 'boolean' ? body.watch : current.watch;
+    return { entries, plugins, credentials, folders, watch };
+  }
+
+  function hasSyncSelection(selections) {
+    return selections.entries.length > 0 || (selections.plugins.enabled && selections.plugins.allow.length > 0)
+      || selections.credentials.enabled || selections.folders.length > 0;
+  }
+
+  async function verifyFromPanel(body) {
+    const candidate = await resolveCandidate(body);
+    const verified = candidate.configText
+      ? await verifyConnection({ configText: candidate.configText, timeoutMs: Math.min(timeoutMs, 8000) })
+      : await verifyConnection({ serverUrl: candidate.serverUrl, token: candidate.token, timeoutMs: Math.min(timeoutMs, 8000) });
+    if (!candidate.workspace) throw Object.assign(new Error('同步空间 workspace 不能为空'), { code: 'workspace_required' });
+    const selections = selectionsFromBody(body);
+    if (!hasSyncSelection(selections)) throw Object.assign(new Error('至少选择一项同步内容'), { code: 'sync_selection_required' });
+    const saved = {
+      serverUrl: verified.server, workspace: candidate.workspace,
+      token: candidate.token || parsedToken(candidate.configText),
+      ...selections,
+    };
+    return { verified, saved };
+  }
+
+  function parsedToken(configText) {
+    return configText ? parseAuthorizationConfig(configText).token : '';
+  }
+
+  async function verifyHandler(body) {
+    const { verified, saved } = await verifyFromPanel({ ...body, save: false });
+    return {
+      serverUrl: saved.serverUrl, workspace: saved.workspace,
+      entries: saved.entries, plugins: saved.plugins, credentials: saved.credentials, folders: saved.folders, watch: saved.watch,
+      instance: verified.instance, device: verified.device, checksum: verified.checksum,
+    };
+  }
+
+  async function saveHandler(body) {
+    const { verified, saved } = await verifyFromPanel({ ...body, save: true });
+    const next = {
+      serverUrl: saved.serverUrl, workspace: saved.workspace, token: saved.token,
+      entries: saved.entries, plugins: saved.plugins, credentials: saved.credentials, folders: saved.folders, watch: saved.watch,
+    };
+    applyRuntime(next, true);
+    return {
+      serverUrl: next.serverUrl, workspace: next.workspace, entries: next.entries,
+      plugins: next.plugins, credentials: next.credentials, folders: next.folders, watch: next.watch,
+      instance: verified.instance, device: verified.device, connected: true,
+    };
+  }
+
+  async function catalogHandler() {
+    const entries = [];
+    const seenEntries = new Set();
+    const configuration = typeof editor?.configuration === 'function' ? editor.configuration() : [];
+    for (const info of configuration) {
+      const id = info?.entry?.options?.id;
+      if (!id || id === selfEntryId || seenEntries.has(id)) continue;
+      let present = false;
+      try { present = readLocalEntryState(info)?.present === true; } catch { /* keep selected entries visible */ }
+      const selected = current.entries.includes(id);
+      if (!present && !selected) continue;
+      seenEntries.add(id);
+      entries.push({ id, label: ENTRY_LABELS[id] || id, selected });
+    }
+    for (const id of current.entries) {
+      if (seenEntries.has(id)) continue;
+      seenEntries.add(id);
+      entries.push({ id, label: ENTRY_LABELS[id] || id, selected: true });
+    }
+    entries.sort((a, b) => Number(b.selected) - Number(a.selected) || a.label.localeCompare(b.label, 'zh-CN'));
+
+    const plugins = [];
+    const pluginManager = typeof ctx.get === 'function' ? ctx.get('pluginManager') : undefined;
+    if (pluginManager && typeof pluginManager.listBundles === 'function') {
+      try {
+        const listed = await pluginManager.listBundles();
+        for (const bundle of Array.isArray(listed) ? listed : []) {
+          if (!bundle || bundle.installed !== true || bundle.availability !== 'profile') continue;
+          if (!allowedBundleName(bundle.name) || !isPortableSource(bundle.source)) continue;
+          plugins.push({
+            name: bundle.name, version: bundle.version || '', description: bundle.description || '',
+            selected: current.plugins.allow.includes(bundle.name),
+          });
+        }
+      } catch (error) { logError(logger, `plugin catalog unavailable: ${error?.message ?? error}`); }
+    }
+    for (const name of current.plugins.allow) {
+      if (!plugins.some(item => item.name === name)) {
+        plugins.push({ name, version: '', description: '', selected: true });
+      }
+    }
+    plugins.sort((a, b) => Number(b.selected) - Number(a.selected) || a.name.localeCompare(b.name));
+
+    const passphraseEnv = current.credentials.passphraseEnv || 'SYNCHUB_CREDENTIALS_PASSPHRASE';
+    const credentialsPath = current.credentials.path
+      ? (path.isAbsolute(current.credentials.path) ? current.credentials.path : path.resolve(dshHome, current.credentials.path))
+      : path.join(dshHome, '.credentials.yaml');
+    return {
+      entries, plugins,
+      credentials: { selected: current.credentials.enabled, passphraseSet: Boolean(process.env[passphraseEnv]), passphraseEnv, path: credentialsPath },
+      folders: current.folders.map(folder => ({ ...folder })),
+      watch: current.watch,
+    };
+  }
+
+  let control = null;
+  const panelEnabled = config.panel?.enabled !== false;
+  const panelPort = Number(config.panel?.port) || 17891;
+  if (panelEnabled) {
+    control = new ControlServer({
+      getStatus: connectionStatus, verify: verifyHandler, save: saveHandler,
+      getCatalog: catalogHandler,
+      getLogs: body => syncLog.snapshot({ limit: body?.limit }),
+      clearLogs: () => syncLog.clear(),
+      port: panelPort, logger,
+    });
+    control.start().then(() => logInfo(logger, `settings panel control listening on 127.0.0.1:${panelPort}`))
+      .catch(error => { control = null; logError(logger, `settings panel control failed to start on 127.0.0.1:${panelPort}: ${error.message}`); });
+  }
+
+  ctx.effect(() => () => {
+    stopStack();
+    control?.stop().catch(() => {});
+  });
+}
+
+// Re-exported for tests and tooling; DSH only calls apply().
+export { SyncEngine, StateStore, readLocalEntryState } from './sync.mjs';
+export { SyncHubClient, SyncHubError } from './client.mjs';
+export { decodeState, encodeState, hashText, mergeEntryStates } from './payload.mjs';
+export { PluginSyncEngine, PLUGIN_SYNC_KEY, buildLocalManifest, parseRemoteManifest } from './plugins.mjs';
+export { CredentialsSyncEngine, CREDENTIALS_SYNC_KEY, sealCredentials, openCredentials, snapshotHash } from './secrets.mjs';
+export { FolderSyncEngine, folderKey, scanFolder, parseFolderSnapshot, applyFolderSnapshot } from './folders.mjs';
+export { LocalWatcher } from './watch.mjs';
+export {
+  ConnectionError, verifyConnection, parseAuthorizationConfig, normalizeServerUrl,
+  connectionChecksum, canonicalJson,
+} from './connect.mjs';
+export { ControlServer } from './control.mjs';

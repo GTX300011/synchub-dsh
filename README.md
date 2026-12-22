@@ -1,0 +1,118 @@
+# SyncHub DSH adapter
+
+DeepSeek Harness (DSH) Host bundle that keeps chosen profile settings in sync with a SyncHub server over a WebSocket-first connection.
+
+It can sync:
+
+- selected DSH config entry overrides (`cordis.patch.yml` overrides, applied through `configEditor`)
+- selected third-party plugin install/enable state (via the official `pluginManager`)
+- optionally `.credentials.yaml` as end-to-end encrypted opaque data
+- optionally selected local folders as opaque snapshots over TLS
+- local changes are detected by a filesystem monitor and trigger an immediate sync
+
+The SyncHub server itself is a separate private project and is **not** included in this repository.
+
+## Requirements
+
+- DSH `0.3.0-rc.4` to `<0.4.0`
+- A SyncHub server and a device token bound to a workspace
+
+## Install
+
+The bundle is a normal DSH profile bundle and has no runtime dependencies.
+
+### From npm
+
+Once published:
+
+```text
+plugin_manager install_bundle target="@synchub/dsh"
+```
+
+or use DSH's Plugins → Add plugin / install entry with the package name.
+
+### From GitHub
+
+```text
+plugin_manager install_bundle target="github:GTX300011/synchub-dsh"
+```
+
+A tarball (`npm pack`), extracted local directory, or a local path can also be installed through the DSH plugin manager.
+
+Restart or reload DSH if the plugin manager asks for it. After installation open **Settings → SyncHub**.
+
+## Configure
+
+1. In the SyncHub admin console, create a device bound to the target workspace.
+2. Open **DSH → Settings → SyncHub**.
+3. Enter the server URL, workspace, and device token (or paste the connection config copied from the admin console).
+4. Check the items to sync:
+   - **Config entries** — checkbox list from the current profile's DSH overrides
+   - **Plugins** — installed, portable third-party plugins (official `@deepseek-ai/*`, `@synchub/dsh`, and `file:`/`link:` packages are excluded)
+   - **Credentials** — `.credentials.yaml` end-to-end encrypted; requires `SYNCHUB_CREDENTIALS_PASSPHRASE` on every device
+   - **Folders** — add an absolute folder path or use the directory picker
+   - **Local change monitor** — watches `package.json`, `cordis.patch.yml`, credentials and selected folders
+5. Click **验证连接** / **保存并连接**.
+
+On first run, installed portable third-party plugins are pre-selected in the checkbox list. Sync selections are stored locally in `$DSH_HOME/state/synchub/panel-<profile>.json` (0600); the token is never written to the repository or logs.
+
+## Sync behavior
+
+- One WebSocket per profile carries both RPC sync (`pull`, `push`, `push_batch`, `snapshot`, read methods) and realtime events (`ready`, `change`, `conflict`, `conflict_resolved`).
+- No HTTP polling. On disconnect the adapter reconnects with exponential backoff and catches up from its saved cursor.
+- Cursor expiry automatically falls back to a paginated snapshot resync.
+- Local changes trigger a sync tick; remote events trigger one too.
+- Concurrent changes use server-side CAS revision checks. Config overrides use three-way merge; folders use whole-snapshot conflict records that block writes until resolved in the SyncHub console.
+- A device token revocation or rotation closes its live WebSocket immediately.
+
+## Folder snapshots
+
+Each selected folder is stored as one opaque item `synchub/folders/<name>` (default name = directory basename, duplicate names get `-2`). A snapshot is canonical JSON with relative POSIX paths, sizes, SHA-256 and base64 file contents.
+
+Limits and exclusions:
+
+- max 2000 files, max 1 MiB per file, max 2 MiB total raw content per folder
+- skipped: symlinks, `node_modules`, `.git`, `sessions`, `attachments`, `dsh-runtimes`, `electron-user-data`, `logs`, `cache`, `recovery`, `repos`, `state`
+- skipped files: `.credentials.yaml`, `pairing.json`, `.env`, `.DS_Store`, `Thumbs.db`
+- deleting removes only files that were present in the previous base snapshot and disappeared remotely; unrelated files added by the user are kept
+
+Folder contents are uploaded as opaque bytes protected by TLS, not client-side encrypted. Do not add folders containing secrets you do not want stored on the SyncHub server.
+
+## Local monitor and logs
+
+- Local monitor: compares local `fs.stat` snapshots (profile files + selected folders) about every 0.9 s, debounces 0.8 s, then triggers a sync only if something changed. It is local filesystem monitoring, not network polling.
+- Sync log: stored locally at `$DSH_HOME/state/synchub/sync-log-<profile>.jsonl` (append-only JSONL, 0600). Up to 5000 normal + 1000 error records; oldest non-error entries are evicted; cleared by the UI clear action. Logs are never uploaded.
+- The full log view is available from the sidebar **同步记录** entry. Startup/completion notices appear briefly at the top-right of the DSH window (`开始同步` / `同步完成`).
+
+## Configuration reference
+
+The bundle inserts a `synchub-dsh` row with these defaults (normally set through the settings panel):
+
+```yaml
+serverUrl: ''
+workspace: ''
+tokenEnv: SYNCHUB_DSH_TOKEN
+entries: []
+plugins:
+  enabled: false
+  allow: []
+credentials:
+  enabled: false
+  path: ''
+  passphraseEnv: SYNCHUB_CREDENTIALS_PASSPHRASE
+folders: []
+watch: true
+```
+
+`tokenEnv` is only a fallback when no token was saved through the panel. `intervalMs` is kept for backward compatibility; event-driven mode does not poll on an interval.
+
+## Security notes
+
+- The device token is stored only in the local 0600 panel file (or the configured environment variable) and is passed to SyncHub in HTTPS / WebSocket handshake headers; token subprotocol auth avoids URLs.
+- Config entries may contain sensitive values: do not put secrets in synced override entries. Use the encrypted credentials file option for `.credentials.yaml`.
+- Folder sync is intentional mirroring; review the selected folder and the exclusion list before enabling it.
+- The server never receives credentials in plaintext when credential sync is used (AES-256-GCM + scrypt envelope).
+
+## License
+
+MIT. See [LICENSE](./LICENSE).
