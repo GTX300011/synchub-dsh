@@ -66,6 +66,8 @@ Sync selections are stored locally in `$DSH_HOME/state/synchub/panel-<profile>.j
 - Concurrent changes use server-side CAS revision checks. Config overrides use three-way merge; folders use whole-snapshot conflict records that block writes until resolved in the SyncHub console.
 - A device token revocation or rotation closes its live WebSocket immediately.
 
+For the full as-built architecture, plugin state machine, data model, verified scope and open questions, see [docs/TECHNICAL_ROUTE.md](./docs/TECHNICAL_ROUTE.md).
+
 ## Folder snapshots
 
 Each selected folder is stored as one opaque item `synchub/folders/<name>` (default name = directory basename, duplicate names get `-2`). A snapshot is canonical JSON with relative POSIX paths, sizes, SHA-256 and base64 file contents.
