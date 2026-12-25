@@ -23,7 +23,7 @@ The bundle is a normal DSH profile bundle and has no runtime dependencies.
 
 ### From npm
 
-Once published:
+Published as `synchub-dsh@0.8.2` (latest):
 
 ```text
 plugin_manager install_bundle target="synchub-dsh"
