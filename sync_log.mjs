@@ -5,6 +5,7 @@
 // - optionally persisted as a local JSONL file (0600) and never uploaded
 import fs from 'node:fs';
 import path from 'node:path';
+import { normalizeConnectionLogEntry } from './connection.mjs';
 
 export const MAX_SYNC_LOGS = 5000;
 export const MAX_SYNC_FAILED_LOGS = 1000;
@@ -41,7 +42,7 @@ export class SyncLogStore {
       try {
         const entry = JSON.parse(line);
         if (!entry || typeof entry !== 'object' || typeof entry.action !== 'string' || typeof entry.timestamp !== 'number') continue;
-        loaded.push({
+        loaded.push(normalizeConnectionLogEntry({
           id: Number.isFinite(Number(entry.id)) ? Number(entry.id) : loaded.length + 1,
           timestamp: entry.timestamp,
           type: typeof entry.type === 'string' ? entry.type : 'info',
@@ -55,7 +56,7 @@ export class SyncLogStore {
           ...(Number.isFinite(Number(entry.failures)) ? { failures: Number(entry.failures) } : {}),
           ...(Number.isFinite(Number(entry.durationMs)) ? { durationMs: Number(entry.durationMs) } : {}),
           ...(typeof entry.reason === 'string' ? { reason: entry.reason } : {}),
-        });
+        }));
       } catch { /* skip corrupt line */ }
     }
     // Replay through the same retention rules so the reloaded view is

@@ -13,6 +13,9 @@ import { parseAuthorizationConfig, verifyConnection } from './connect.mjs';
 import { ControlServer } from './control.mjs';
 import { FolderSyncEngine } from './folders.mjs';
 import { LocalWatcher } from './watch.mjs';
+import {
+  CONNECTION_INTERRUPTED, CONNECTION_READY, CONNECTION_RESTORED, isReconnectableSyncError,
+} from './connection.mjs';
 import { PluginSyncEngine, allowedBundleName, isPortableSource } from './plugins.mjs';
 import { CredentialsSyncEngine } from './secrets.mjs';
 import { PLUGIN_ENTRY_ID, StateStore, SyncEngine, readLocalEntryState } from './sync.mjs';
@@ -407,11 +410,17 @@ export function apply(ctx, config = {}) {
       const run = syncLog.startRun({ reason, notify });
       (async () => {
         let failures = 0;
+        let transient = 0;
         do {
           syncAgain = false;
           for (const [label, item] of engines) {
             try { await item.tick(); } catch (error) {
               if (stopped) break;
+              if (isReconnectableSyncError(error)) {
+                transient += 1;
+                logInfo(logger, `${label} sync deferred while WebSocket reconnects: ${error?.message ?? String(error)}`);
+                continue;
+              }
               failures += 1;
               logError(logger, `${label} sync tick failed after ${reason}: ${error?.message ?? String(error)}`);
               const errorCategory = label === 'plugins' ? 'plugins' : label === 'credentials' ? 'credentials' : label === 'folders' ? 'folders' : 'config';
@@ -423,7 +432,8 @@ export function apply(ctx, config = {}) {
             }
           }
         } while (syncAgain && !stopped);
-        if (!stopped) syncLog.finishRun({ failures, reason });
+        if (!stopped && transient > 0 && failures === 0) syncLog.activeRun = null;
+        else if (!stopped) syncLog.finishRun({ failures, reason });
         else syncLog.activeRun = null;
       })().finally(() => {
         syncing = false;
@@ -434,13 +444,27 @@ export function apply(ctx, config = {}) {
       if (event?.type === 'ready') runSync('ready');
       else if (event?.type === 'change' || event?.type === 'conflict' || event?.type === 'conflict_resolved') runSync(event.type);
     });
+    let connectionInterrupted = false;
     const stopStatus = client.onStatus(status => {
       if (status.state === 'fatal') {
+        connectionInterrupted = false;
         logError(logger, `sync connection stopped: ${status.error?.message ?? 'authentication failed'}`);
         syncLog.record({ type: 'error', category: 'connection', action: '连接已停止', status: 'error', message: status.error?.message ?? 'authentication failed' });
       }
-      else if (status.state === 'ready') logInfo(logger, `WebSocket sync connected${status.reconnected ? ' again' : ''}`);
-      else if (status.state === 'disconnected') syncLog.record({ type: 'info', category: 'connection', action: '连接断开', status: 'error', message: '正在自动重连…' });
+      else if (status.state === 'ready') {
+        const restored = connectionInterrupted || status.reconnected === true;
+        connectionInterrupted = false;
+        logInfo(logger, `WebSocket sync connected${restored ? ' again' : ''}`);
+        syncLog.record(restored ? CONNECTION_RESTORED : CONNECTION_READY);
+      } else if (status.state === 'disconnected') {
+        // The transport emits one disconnected event per failed attempt. Only
+        // the first transition of an outage becomes a neutral info record.
+        if (!connectionInterrupted) {
+          connectionInterrupted = true;
+          logInfo(logger, 'WebSocket sync interrupted; waiting for automatic reconnect');
+          syncLog.record(CONNECTION_INTERRUPTED);
+        }
+      }
     });
     const stopDriver = () => {
       stopped = true;

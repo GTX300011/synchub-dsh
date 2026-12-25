@@ -14,7 +14,7 @@ The SyncHub server itself is a separate private project and is **not** included 
 
 ## Requirements
 
-- DSH `0.3.0-rc.4` to `<0.4.0`
+- DSH `0.3.0-rc.4` to `<0.4.0`（0.8.2 已在 DSH `0.3.0-rc.5` 实机验证）
 - A SyncHub server and a device token bound to a workspace
 
 ## Install
@@ -86,6 +86,14 @@ Folder contents are uploaded as opaque bytes protected by TLS, not client-side e
 - Local monitor: compares local `fs.stat` snapshots (profile files + selected folders) about every 0.9 s, debounces 0.8 s, then triggers a sync only if something changed. It is local filesystem monitoring, not network polling.
 - Sync log: stored locally at `$DSH_HOME/state/synchub/sync-log-<profile>.jsonl` (append-only JSONL, 0600). Up to 5000 normal + 1000 error records; oldest non-error entries are evicted; cleared by the UI clear action. Logs are never uploaded.
 - The full log view is available from the sidebar **同步记录** entry. Startup/completion notices appear briefly at the top-right of the DSH window (`开始同步` / `同步完成`).
+
+### 0.8.2: automatic reconnect is not an error
+
+- The first WebSocket interruption of an outage is recorded as a neutral blue **信息** `连接暂时中断` (`status: "info"`), not a red error; repeated reconnect attempts during the same outage do not add more records.
+- On reconnect the log records `实时连接已恢复` (or `实时连接已建立` for the initial connection) as information.
+- If an event-driven sync tick fails only because the transport is reconnecting, it is deferred silently and not counted in the summary failures or in `错误`; fatal auth/token failures and real sync failures keep their error status.
+- Existing local history is normalized when reloaded: old `connection / 连接断开 / status=error` rows become neutral `连接暂时中断` entries, so the error counter no longer includes historical reconnect blips. The original JSONL file is compacted normally by the existing retention flow.
+- Tests: `npm test` (Node built-in test runner) covers transient-error classification and legacy log normalization.
 
 ## Configuration reference
 
