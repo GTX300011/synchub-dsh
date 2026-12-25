@@ -4,6 +4,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 
 import { SyncHubError } from './client.mjs';
+import { mergePluginManifests } from './plugin_merge.mjs';
 
 export const PLUGIN_SYNC_KEY = 'synchub/plugins';
 export const PLUGIN_MANIFEST_VERSION = 1;
@@ -95,6 +96,11 @@ export function parseRemoteManifest(text, allow, { allowAny = false } = {}) {
   }
   const canonical = canonicalManifest(bundles);
   return { ok: true, text: canonical, hash: hashManifest(canonical), bundles: JSON.parse(canonical).bundles };
+}
+
+function decodeConflictSnapshot(snapshot) {
+  if (!snapshot || snapshot.deleted === true || typeof snapshot.content_b64 !== 'string') return null;
+  try { return Buffer.from(snapshot.content_b64, 'base64').toString('utf8'); } catch { return null; }
 }
 
 function newPluginState() {
@@ -331,6 +337,15 @@ export class PluginSyncEngine {
       state.conflictId = result.conflictId;
       this.persist();
       this.logWarn(`plugin snapshot conflict #${result.conflictId}: resolve it in the SyncHub console; open conflicts block automatic plugin changes`);
+      // Routine version bumps are common. Try the conservative, key-aware
+      // three-way merge immediately instead of making the user resolve a
+      // safe inventory merge by hand. Ambiguous changes stay open.
+      try {
+        const detail = await this.client.getConflict(result.conflictId);
+        if (detail?.status === 'open') await this.tryAutoResolveConflict(detail);
+      } catch (error) {
+        this.logWarn(`plugin conflict #${result.conflictId} auto-merge deferred: ${error?.message ?? String(error)}`);
+      }
       return;
     }
     state.pending = null;
@@ -341,6 +356,80 @@ export class PluginSyncEngine {
     this.warned.clear();
     this.persist();
     this.logInfo(`published plugin snapshot revision ${result.revision} (${local.bundles.length} bundle(s))`);
+  }
+
+  /**
+   * Automatically resolve only unambiguous plugin-manifest conflicts:
+   * independent bundle changes, version-only upgrades, and cases where one
+   * side already supersedes the other. Anything else returns false and keeps
+   * the server conflict open for manual resolution.
+   */
+  async tryAutoResolveConflict(detail) {
+    const state = this.state.plugins;
+    const conflictId = Number(detail?.id ?? state.conflictId);
+    const remoteRevision = Number(detail?.remote_revision ?? detail?.remote?.revision ?? 0);
+    if (!conflictId || !remoteRevision) return false;
+    const merged = mergePluginManifests({
+      baseText: decodeConflictSnapshot(detail.base),
+      remoteText: decodeConflictSnapshot(detail.remote),
+      candidateText: decodeConflictSnapshot(detail.candidate),
+    });
+    if (!merged.ok) {
+      this.warnOnce(`auto-merge:${conflictId}:${merged.reason + ':' + remoteRevision}`,
+        `plugin conflict #${conflictId} needs manual resolution: ${merged.reason}`);
+      return false;
+    }
+    // Only resolve the snapshot we actually offered. If the local profile
+    // drifted while the conflict was open, leave it for the next reconciliation
+    // instead of publishing or applying a stale merge.
+    const candidateHash = hashManifest(decodeConflictSnapshot(detail.candidate));
+    if ((await this.snapshotLocal()).hash !== candidateHash) {
+      this.warnOnce(`auto-merge:${conflictId}:local-drift:${candidateHash}`,
+        `plugin conflict #${conflictId} kept open: local plugin inventory changed after the candidate was captured`);
+      return false;
+    }
+    const checked = parseRemoteManifest(merged.text, this.allow, { allowAny: this.autoInstall });
+    if (!checked.ok) {
+      this.warnOnce(`auto-merge:${conflictId}:invalid:${checked.reason}`,
+        `plugin conflict #${conflictId} needs manual resolution: merged manifest rejected (${checked.reason})`);
+      return false;
+    }
+    const result = await this.client.push({
+      key: this.key, baseRevision: remoteRevision,
+      mutationId: this.mutationIdFactory(), payloadText: checked.text,
+      resolvesConflictId: conflictId,
+    });
+    if (result.conflict) {
+      state.pending = null;
+      state.conflictId = result.conflictId;
+      this.persist();
+      this.logWarn(`plugin auto-merge raced another change; conflict #${result.conflictId} remains open for the next reconciliation`);
+      return true;
+    }
+    state.pending = null;
+    state.conflictId = 0;
+    state.retryAt = 0;
+    this.warned.clear();
+    const local = await this.snapshotLocal();
+    if (local.hash === checked.hash) {
+      state.baselineHash = checked.hash;
+      state.baselineRevision = Number(result.revision);
+      this.persist();
+      this.logInfo(`auto-merged plugin conflict #${conflictId} as revision ${result.revision}: ${merged.summary}`);
+      return true;
+    }
+    // The merged manifest includes remote-only plugin changes this device has
+    // not installed yet. Publish the merged inventory first, then converge the
+    // local profile through the normal applyRemoteAndCommit path (which also
+    // retries safely if an install/update fails).
+    state.baselineHash = null;
+    state.baselineRevision = 0;
+    this.persist();
+    this.logInfo(`auto-merged plugin conflict #${conflictId} as revision ${result.revision}; applying merged inventory locally: ${merged.summary}`);
+    await this.applyRemoteAndCommit({
+      ...checked, revision: Number(result.revision), contentHash: result.contentHash ?? hashManifest(checked.text),
+    });
+    return true;
   }
 
   async reconcile() {
@@ -363,7 +452,10 @@ export class PluginSyncEngine {
           throw error;
         }
       }
-      if (detail?.status === 'open') return;
+      if (detail?.status === 'open') {
+        await this.tryAutoResolveConflict(detail);
+        return;
+      }
       if (detail?.status === 'resolved' || detail?.status === 'superseded') {
         const fresh = this.parseRemote(await this.readRemote());
         if (!fresh || fresh.invalid) {

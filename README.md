@@ -95,6 +95,17 @@ Folder contents are uploaded as opaque bytes protected by TLS, not client-side e
 - Existing local history is normalized when reloaded: old `connection / 连接断开 / status=error` rows become neutral `连接暂时中断` entries, so the error counter no longer includes historical reconnect blips. The original JSONL file is compacted normally by the existing retention flow.
 - Tests: `npm test` (Node built-in test runner) covers transient-error classification and legacy log normalization.
 
+### 0.8.3: safe automatic merge for plugin-inventory conflicts
+
+- A `synchub/plugins` conflict is now first inspected as a three-way change (base / remote / local candidate), bundle by bundle, instead of immediately asking the user to pick one whole snapshot.
+- Automatically merged:
+  - edits to different plugin bundles;
+  - one-sided updates/removals where the other side is still at the base;
+  - version-only upgrades of the same bundle when both sides changed it, the enabled flag is unchanged, and the source stays the same registry package or Git repository (higher valid semver wins).
+- The merged inventory is submitted as the next revision with `resolves_conflict_id`, so the server conflict closes and local profiles converge through the normal `applyRemote` path (including remote-only plugin updates).
+- Still manual conflicts: enabled/disabled toggles against another edit, switching source/repository, removal-versus-edit, concurrent differing additions, malformed/absent snapshots, or when the local profile drifted after the candidate was captured. No server or cloud changes are required; the existing conflict API already returns base/remote/candidate and accepts the resolving push.
+- Tests: `npm test` covers the real 0.8.2 version-upgrade conflict as well as independent merges, semver upgrades, unsafe cases, publishing the merged revision, applying remote-only updates and keeping ambiguous conflicts open.
+
 ## Configuration reference
 
 The bundle inserts a `synchub-dsh` row with these defaults (normally set through the settings panel):
