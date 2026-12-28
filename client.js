@@ -176,7 +176,7 @@ window.__ModuleLoader__.load({
       return entries.map(entry => {
         if (entry.category === 'summary') {
           const stats = entry.stats || {};
-          const changed = [['config', '配置'], ['plugins', '插件'], ['credentials', '凭据'], ['folders', '文件夹']].filter(([key]) => Number(stats[key]) > 0);
+          const changed = [['config', '配置'], ['plugins', '插件'], ['credentials', '凭据'], ['folders', '文件夹'], ['skills', '技能'], ['mcp', 'MCP']].filter(([key]) => Number(stats[key]) > 0);
           return h('div', { className: 'synchub-log-summary', key: `log-${entry.id}` },
             h('div', { className: 'synchub-log-summary-head' },
               h('div', { className: 'synchub-log-summary-title' },
@@ -211,9 +211,9 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = useState(null);
       const [pasteText, setPasteText] = useState('');
       const [form, setForm] = useState({
-        serverUrl: '', workspace: '', token: '', entries: [], plugins: [], pluginsAutoInstall: true, credentials: false, credentialsPassphrase: '', clearPassphrase: false, folders: [], watch: true,
+        serverUrl: '', workspace: '', token: '', entries: [], plugins: [], pluginsAutoInstall: true, credentials: false, credentialsPassphrase: '', clearPassphrase: false, folders: [], watch: true, skills: false, skillsAllow: '', mcp: false, mcpAllow: '',
       });
-      const [catalog, setCatalog] = useState({ entries: [], plugins: [], credentials: {}, folders: [], watch: true });
+      const [catalog, setCatalog] = useState({ entries: [], plugins: [], credentials: {}, folders: [], watch: true, skills: { available: [] }, mcp: { available: [] } });
       const [folderInput, setFolderInput] = useState('');
 
       async function loadStatus() {
@@ -233,6 +233,10 @@ window.__ModuleLoader__.load({
             credentialsPassphrase: '', clearPassphrase: false,
             folders: Array.isArray(result.folders) ? result.folders : current.folders,
             watch: result.watch !== false,
+            skills: result.skills?.enabled === true,
+            skillsAllow: Array.isArray(result.skills?.allow) ? result.skills.allow.join(', ') : current.skillsAllow,
+            mcp: result.mcp?.enabled === true,
+            mcpAllow: Array.isArray(result.mcp?.allow) ? result.mcp.allow.join(', ') : current.mcpAllow,
             token: '',
           }));
         } catch (caught) {
@@ -287,6 +291,14 @@ window.__ModuleLoader__.load({
           },
           folders: form.folders.map(folder => ({ name: folder.name, path: folder.path })),
           watch: form.watch,
+          skills: {
+            enabled: form.skills,
+            allow: form.skillsAllow.split(/[,\n]/).map(name => name.trim()).filter(Boolean),
+          },
+          mcp: {
+            enabled: form.mcp,
+            allow: form.mcpAllow.split(/[,\n]/).map(name => name.trim()).filter(Boolean),
+          },
         };
       }
       function payload() {
@@ -445,6 +457,34 @@ window.__ModuleLoader__.load({
               directoryPicker ? h('button', { type: 'button', className: 'synchub-btn', onClick: pickFolder, disabled: Boolean(busy) }, '选择…') : null)),
           h('div', { className: 'synchub-field' },
             h('label', { className: 'synchub-check synchub-check-wide' },
+              h('input', { id: 'synchub-skills', type: 'checkbox', checked: form.skills, onChange: event => update('skills', event.target.checked), disabled: Boolean(busy) }),
+              h('span', null, '自定义 Skills（按白名单）')),
+            form.skills ? h('div', { className: 'synchub-folder-add' },
+              h('input', {
+                id: 'synchub-skills-allow', value: form.skillsAllow,
+                placeholder: '技能名，用逗号分隔，例如 my-skill, another-skill',
+                spellCheck: false, disabled: Boolean(busy),
+                onChange: event => update('skillsAllow', event.target.value),
+              })) : null,
+            form.skills && Array.isArray(catalog.skills?.available) && catalog.skills.available.length
+              ? h('small', { className: 'synchub-hint' }, '本机用户技能：' + catalog.skills.available.join(', ')) : null,
+            h('small', { className: 'synchub-hint' }, '仅同步白名单中的用户技能（~/.dsh/skills、~/.agents/skills）；内置/插件自带技能不参与。单技能最多 200 个文件、单文件 512 KiB、总内容 2 MiB，符号链接与隐藏文件跳过。')),
+          h('div', { className: 'synchub-field' },
+            h('label', { className: 'synchub-check synchub-check-wide' },
+              h('input', { id: 'synchub-mcp', type: 'checkbox', checked: form.mcp, onChange: event => update('mcp', event.target.checked), disabled: Boolean(busy) }),
+              h('span', null, 'MCP 服务器定义（按白名单，仅非敏感字段）')),
+            form.mcp ? h('div', { className: 'synchub-folder-add' },
+              h('input', {
+                id: 'synchub-mcp-allow', value: form.mcpAllow,
+                placeholder: 'MCP 名称（字母/数字/_/-），用逗号分隔',
+                spellCheck: false, disabled: Boolean(busy),
+                onChange: event => update('mcpAllow', event.target.value),
+              })) : null,
+            form.mcp && Array.isArray(catalog.mcp?.available) && catalog.mcp.available.length
+              ? h('small', { className: 'synchub-hint' }, '本机 MCP：' + catalog.mcp.available.join(', ')) : null,
+            h('small', { className: 'synchub-hint' }, '只同步可移植的非敏感定义；env/headers 只能含 ${credential:REF} 模板，含明文密钥、cwd、OAuth、绝对命令路径或未知字段的服务器会跳过。新设备的远端 MCP 默认保持禁用，启用开关不在设备间覆盖。')),
+          h('div', { className: 'synchub-field' },
+            h('label', { className: 'synchub-check synchub-check-wide' },
               h('input', { type: 'checkbox', checked: form.watch, onChange: event => update('watch', event.target.checked), disabled: Boolean(busy) }),
               h('span', null, '本地变化监测'))),
           h('div', { className: 'synchub-field' },
@@ -523,6 +563,8 @@ window.__ModuleLoader__.load({
               h('option', { value: 'plugins' }, '插件'),
               h('option', { value: 'credentials' }, '凭据'),
               h('option', { value: 'folders' }, '文件夹'),
+              h('option', { value: 'skills' }, '技能'),
+              h('option', { value: 'mcp' }, 'MCP'),
               h('option', { value: 'failed' }, '仅失败')),
             h('button', { type: 'button', className: 'synchub-log-btn', onClick: () => setRefreshKey(value => value + 1) }, '刷新'),
             h('button', { type: 'button', className: 'synchub-log-btn', onClick: clearLogs }, '清空'))),

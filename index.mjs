@@ -16,6 +16,8 @@ import { LocalWatcher } from './watch.mjs';
 import {
   CONNECTION_INTERRUPTED, CONNECTION_READY, CONNECTION_RESTORED, isReconnectableSyncError,
 } from './connection.mjs';
+import { SkillSyncEngine, defaultSkillRoots, findLocalSkill, isValidSkillName, normalizeSkillNames } from './skills.mjs';
+import { McpSyncEngine, findMcpInfo, isValidMcpName, normalizeMcpNames, readMcpServers } from './mcp.mjs';
 import { PluginSyncEngine, allowedBundleName, isPortableSource } from './plugins.mjs';
 import { CredentialsSyncEngine } from './secrets.mjs';
 import { PLUGIN_ENTRY_ID, StateStore, SyncEngine, readLocalEntryState } from './sync.mjs';
@@ -59,6 +61,23 @@ function readPluginConfig(raw) {
     allow,
     autoInstall,
   };
+}
+
+function normalizeOptionalFeature(raw, fallback, normalizeNames) {
+  const base = fallback && typeof fallback === 'object' && !Array.isArray(fallback) ? fallback : {};
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  return {
+    enabled: source.enabled === true,
+    allow: normalizeNames(source.allow !== undefined ? source.allow : base.allow),
+  };
+}
+
+function normalizeSkillsConfig(raw, fallback) {
+  return normalizeOptionalFeature(raw, fallback, normalizeSkillNames);
+}
+
+function normalizeMcpConfig(raw, fallback) {
+  return normalizeOptionalFeature(raw, fallback, normalizeMcpNames);
 }
 
 function normalizeEntries(value) {
@@ -269,6 +288,8 @@ export function apply(ctx, config = {}) {
     entries: normalizeEntries(config.entries),
   };
   const configuredPlugins = readPluginConfig(config.plugins);
+  const configuredSkills = normalizeSkillsConfig(config.skills, {});
+  const configuredMcp = normalizeMcpConfig(config.mcp, {});
   let defaultPlugins = configuredPlugins;
   if (!defaultPlugins.enabled && defaultPlugins.allow.length === 0) {
     const installed = installedPortablePluginNames(profileDir);
@@ -291,6 +312,8 @@ export function apply(ctx, config = {}) {
       ? normalizeCredentials(initialPanel.credentials, defaultCredentials) : defaultCredentials,
     folders: initialFolders,
     watch: initialPanel.watch !== false,
+    skills: initialPanel.skills !== undefined ? normalizeSkillsConfig(initialPanel.skills, configuredSkills) : configuredSkills,
+    mcp: initialPanel.mcp !== undefined ? normalizeMcpConfig(initialPanel.mcp, configuredMcp) : configuredMcp,
   };
   // Older panel files stored plugin-owned config entries (for example
   // opencode-go) in the flat entries list. Keep only DSH system entries there;
@@ -305,6 +328,8 @@ export function apply(ctx, config = {}) {
     stack = null;
     old.engine.stop();
     old.pluginEngine?.stop();
+    old.skillEngine?.stop();
+    old.mcpEngine?.stop();
     old.credentialsEngine?.stop();
     old.folderEngine?.stop();
     old.watcher?.stop();
@@ -315,10 +340,14 @@ export function apply(ctx, config = {}) {
   function startStack(settings) {
     if (!editor) return null;
     const pluginConfig = readPluginConfig(settings.plugins);
+    const skillsConfig = normalizeSkillsConfig(settings.skills, {});
+    const mcpConfig = normalizeMcpConfig(settings.mcp, {});
     const effectiveEntries = effectiveEntriesFor(settings);
     const managedPlugins = effectivePluginNames(settings);
     const hasWork = effectiveEntries.length > 0 || pluginConfig.enabled
-      || settings.credentials?.enabled === true || (settings.folders?.length || 0) > 0;
+      || settings.credentials?.enabled === true || (settings.folders?.length || 0) > 0
+      || (skillsConfig.enabled && skillsConfig.allow.length > 0)
+      || (mcpConfig.enabled && mcpConfig.allow.length > 0);
     if (!settings.serverUrl || !settings.workspace || !hasWork) {
       logError(logger, 'not started: configure serverUrl, workspace and at least one sync item');
       return null;
@@ -388,12 +417,34 @@ export function apply(ctx, config = {}) {
       });
       logInfo(logger, `folder sync enabled for ${settings.folders.length} folder(s)`);
     }
+    const agentsHome = process.env.DSH_AGENTS_HOME || path.join(os.homedir(), '.agents');
+    let skillEngine = null;
+    if (skillsConfig.enabled && skillsConfig.allow.length > 0) {
+      skillEngine = new SkillSyncEngine({
+        client, allow: skillsConfig.allow, state, persist: () => stateStore.save(state), logger, syncLog,
+        roots: defaultSkillRoots({ dshHome, agentsHome }),
+      });
+      logInfo(logger, `skill sync enabled for ${skillsConfig.allow.length} allowlisted user skill(s)`);
+    }
+    let mcpEngine = null;
+    if (mcpConfig.enabled && mcpConfig.allow.length > 0) {
+      if (!findMcpInfo(editor)) logError(logger, 'MCP sync skipped: the DSH mcp-manager entry is unavailable in this profile');
+      else {
+        mcpEngine = new McpSyncEngine({
+          client, editor, allow: mcpConfig.allow, state, persist: () => stateStore.save(state), logger, syncLog,
+        });
+        logInfo(logger, `MCP definition sync enabled for ${mcpConfig.allow.length} allowlisted server(s); literal secrets/local-only fields stay local`);
+      }
+    }
     engine.start();
     pluginEngine?.start();
+    skillEngine?.start();
+    mcpEngine?.start();
     credentialsEngine?.start();
     folderEngine?.start();
     const engines = [
       ['config', engine], ['plugins', pluginEngine], ['credentials', credentialsEngine], ['folders', folderEngine],
+      ['skills', skillEngine], ['mcp', mcpEngine],
     ].filter(([, item]) => Boolean(item));
     let stopped = false;
     let syncing = false;
@@ -423,8 +474,8 @@ export function apply(ctx, config = {}) {
               }
               failures += 1;
               logError(logger, `${label} sync tick failed after ${reason}: ${error?.message ?? String(error)}`);
-              const errorCategory = label === 'plugins' ? 'plugins' : label === 'credentials' ? 'credentials' : label === 'folders' ? 'folders' : 'config';
-              const errorLabel = label === 'plugins' ? '插件' : label === 'credentials' ? '凭据' : label === 'folders' ? '文件夹' : '配置';
+              const errorCategory = ['plugins', 'credentials', 'folders', 'skills', 'mcp'].includes(label) ? label : 'config';
+              const errorLabel = label === 'plugins' ? '插件' : label === 'credentials' ? '凭据' : label === 'folders' ? '文件夹' : label === 'skills' ? '技能' : label === 'mcp' ? 'MCP' : '配置';
               syncLog.record({
                 type: 'error', category: errorCategory, action: `${errorLabel}同步失败`,
                 status: 'error', message: error?.message ?? String(error),
@@ -479,15 +530,18 @@ export function apply(ctx, config = {}) {
       ];
       if (credentialsEngine && credentialsPath) targets.push({ kind: 'file', path: credentialsPath });
       for (const folder of settings.folders ?? []) targets.push({ kind: 'directory', path: folder.path });
+      for (const root of skillEngine?.roots ?? []) {
+        if (fs.existsSync(root)) targets.push({ kind: 'directory', path: root });
+      }
       watcher = new LocalWatcher({ targets, debounceMs: 800, onChange: () => runSync('local'), logger });
       watcher.start();
     }
     client.connect().catch(error => logError(logger, `WebSocket connection failed [${error?.code ?? 'network_error'}]: ${error?.message ?? String(error)}`));
-    logInfo(logger, `syncing ${engine.entries.length} allowlisted entr${engine.entries.length === 1 ? 'y' : 'ies'}, ${pluginEngine ? pluginConfig.allow.length : 0} plugin(s), ${folderEngine ? settings.folders.length : 0} folder(s) in workspace ${settings.workspace} over WebSocket`);
+    logInfo(logger, `syncing ${engine.entries.length} allowlisted entr${engine.entries.length === 1 ? 'y' : 'ies'}, ${pluginEngine ? pluginConfig.allow.length : 0} plugin(s), ${folderEngine ? settings.folders.length : 0} folder(s), ${skillEngine ? skillsConfig.allow.length : 0} skill(s), ${mcpEngine ? mcpConfig.allow.length : 0} MCP server(s) in workspace ${settings.workspace} over WebSocket`);
     verifyConnection({ serverUrl: settings.serverUrl, token: settings.token, timeoutMs })
       .then(result => logInfo(logger, `connected · ${result.instance.name} / ${result.device.name} (${result.device.id}) · ${result.server}`))
       .catch(error => logError(logger, `connection verification failed [${error?.code ?? 'connection_failed'}]: ${error?.message ?? String(error)}`));
-    return { engine, pluginEngine, credentialsEngine, folderEngine, watcher, client, stopDriver };
+    return { engine, pluginEngine, skillEngine, mcpEngine, credentialsEngine, folderEngine, watcher, client, stopDriver };
   }
 
   function applyRuntime(settings, save) {
@@ -507,7 +561,7 @@ export function apply(ctx, config = {}) {
       entries: systemEntriesOnly(current.entries), hasToken: Boolean(current.token),
       tokenSource: current.token === process.env[tokenEnv] ? 'env' : current.token ? 'panel' : 'none',
       plugins: current.plugins, credentials: publicCredentials(current.credentials),
-      folders: current.folders, watch: current.watch,
+      folders: current.folders, watch: current.watch, skills: current.skills, mcp: current.mcp,
     };
     if (!current.serverUrl || !current.token) return { ...base, connected: false, error: '缺少服务器地址或设备令牌' };
     try {
@@ -542,12 +596,16 @@ export function apply(ctx, config = {}) {
     const credentials = body.credentials !== undefined ? normalizeCredentials(body.credentials, current.credentials) : current.credentials;
     const folders = body.folders !== undefined ? normalizeFolders(body.folders, { strict: true }) : current.folders;
     const watch = typeof body.watch === 'boolean' ? body.watch : current.watch;
-    return { entries, plugins, credentials, folders, watch };
+    const skills = body.skills !== undefined ? normalizeSkillsConfig(body.skills, current.skills) : current.skills;
+    const mcp = body.mcp !== undefined ? normalizeMcpConfig(body.mcp, current.mcp) : current.mcp;
+    return { entries, plugins, credentials, folders, watch, skills, mcp };
   }
 
   function hasSyncSelection(selections) {
     return effectiveEntriesFor(selections).length > 0 || selections.plugins.enabled
-      || selections.credentials.enabled || selections.folders.length > 0;
+      || selections.credentials.enabled || selections.folders.length > 0
+      || (selections.skills?.enabled === true && selections.skills.allow.length > 0)
+      || (selections.mcp?.enabled === true && selections.mcp.allow.length > 0);
   }
 
   async function verifyFromPanel(body) {
@@ -575,6 +633,7 @@ export function apply(ctx, config = {}) {
     return {
       serverUrl: saved.serverUrl, workspace: saved.workspace,
       entries: saved.entries, plugins: saved.plugins, credentials: publicCredentials(saved.credentials), folders: saved.folders, watch: saved.watch,
+      skills: saved.skills, mcp: saved.mcp,
       instance: verified.instance, device: verified.device, checksum: verified.checksum,
     };
   }
@@ -584,11 +643,13 @@ export function apply(ctx, config = {}) {
     const next = {
       serverUrl: saved.serverUrl, workspace: saved.workspace, token: saved.token,
       entries: saved.entries, plugins: saved.plugins, credentials: saved.credentials, folders: saved.folders, watch: saved.watch,
+      skills: saved.skills, mcp: saved.mcp,
     };
     applyRuntime(next, true);
     return {
       serverUrl: next.serverUrl, workspace: next.workspace, entries: next.entries,
       plugins: next.plugins, credentials: publicCredentials(next.credentials), folders: next.folders, watch: next.watch,
+      skills: next.skills, mcp: next.mcp,
       instance: verified.instance, device: verified.device, connected: true,
     };
   }
@@ -663,11 +724,25 @@ export function apply(ctx, config = {}) {
     const credentialsPath = current.credentials.path
       ? (path.isAbsolute(current.credentials.path) ? current.credentials.path : path.resolve(dshHome, current.credentials.path))
       : path.join(dshHome, '.credentials.yaml');
+    const skillRoots = defaultSkillRoots({ dshHome, agentsHome: process.env.DSH_AGENTS_HOME || path.join(os.homedir(), '.agents') });
+    const skillNames = new Set();
+    for (const root of skillRoots) {
+      let entries = [];
+      try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { /* missing root */ }
+      for (const entry of entries) {
+        const name = entry.isDirectory() ? entry.name : entry.name.endsWith('.md') ? entry.name.slice(0, -3) : '';
+        if (isValidSkillName(name) && findLocalSkill(name, skillRoots)) skillNames.add(name);
+      }
+    }
+    let mcpAvailable = [];
+    try { mcpAvailable = Object.keys(readMcpServers(editor)).filter(isValidMcpName); } catch { /* MCP manager unavailable */ }
     return {
       entries, plugins, autoInstall,
       credentials: { selected: current.credentials.enabled, ...publicCredentials(current.credentials), path: credentialsPath },
       folders: current.folders.map(folder => ({ ...folder })),
       watch: current.watch,
+      skills: { selected: current.skills.enabled, allow: current.skills.allow, available: [...skillNames].sort(), roots: skillRoots },
+      mcp: { selected: current.mcp.enabled, allow: current.mcp.allow, available: mcpAvailable.sort() },
     };
   }
 

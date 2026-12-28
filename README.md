@@ -7,6 +7,8 @@ It can sync:
 - selected DSH config entry overrides (`cordis.patch.yml` overrides, applied through `configEditor`)
 - selected third-party plugin install/enable state (via the official `pluginManager`)
 - optionally `.credentials.yaml` as end-to-end encrypted opaque data
+- optionally allowlisted user-authored skills (file snapshots under `~/.dsh/skills` / `~/.agents/skills`)
+- optionally allowlisted non-secret MCP server definitions (`mcp-manager.config.servers`)
 - optionally selected local folders as opaque snapshots over TLS
 - local changes are detected by a filesystem monitor and trigger an immediate sync
 
@@ -14,7 +16,7 @@ The SyncHub server itself is a separate private project and is **not** included 
 
 ## Requirements
 
-- DSH `0.3.0-rc.4` to `<0.4.0`（0.8.2 已在 DSH `0.3.0-rc.5` 实机验证）
+- DSH `0.3.0-rc.4` to `<0.5.0`（0.8.2/0.8.3 已在 `0.3.0-rc.5` 验证；0.9.0 适配 `0.4.0-rc.1` 的 ConfigEditor/MCP manager/技能根约定）
 - A SyncHub server and a device token bound to a workspace
 
 ## Install
@@ -23,7 +25,7 @@ The bundle is a normal DSH profile bundle and has no runtime dependencies.
 
 ### From npm
 
-Published as `synchub-dsh@0.8.2` (latest):
+Published as `synchub-dsh@0.9.0` (latest):
 
 ```text
 plugin_manager install_bundle target="synchub-dsh"
@@ -52,6 +54,8 @@ Restart or reload DSH if the plugin manager asks for it. After installation open
    - **允许自动安装远端插件** (`plugins.autoInstall`, default on) — while on, all installed portable third-party plugins are treated as selected and missing portable third-party plugins named by the remote `synchub/plugins` manifest are installed automatically. Turn it off to pick individual plugins; automatic installation still refuses official, self, and local-source packages.
    - **Credentials** — `.credentials.yaml` end-to-end encrypted. Enter the shared passphrase in the password field shown after checking it; it is stored only in the local panel file (0600), never returned by status/catalog, never logged and never synced. The `SYNCHUB_CREDENTIALS_PASSPHRASE` environment variable also works and takes precedence. Every device must use the same passphrase.
    - **Folders** — add an absolute folder path or use the directory picker
+   - **自定义 Skills** — enable and enter a comma-separated allowlist of skill names (kebab-case). Only user roots `~/.dsh/skills` and `~/.agents/skills` are scanned; project skills, built-in skills and plugin-bundled skills are never uploaded. Hidden files, symlinks and oversized bundles are skipped/rejected; each skill allows up to 200 files, 512 KiB per file and 2 MiB raw total.
+   - **MCP 服务器定义** — enable and enter a comma-separated allowlist of MCP server names. Only portable non-secret definitions are synced; literal env/header values, `cwd`, `oauth`, absolute command paths, unknown fields and secret-looking URL query parameters make a server local-only and skip it with a warning. `env`/`headers` values may only contain `${credential:REF}` templates (for example `Bearer ${credential:MCP_TOKEN}`). New remote MCP servers are written with `enabled: false`; each device's `enabled` choice and OAuth grants stay local.
    - **Local change monitor** — watches `package.json`, `cordis.patch.yml`, credentials and selected folders
 5. Click **验证连接** / **保存并连接**.
 
@@ -64,6 +68,7 @@ Sync selections are stored locally in `$DSH_HOME/state/synchub/panel-<profile>.j
 - Cursor expiry automatically falls back to a paginated snapshot resync.
 - Local changes trigger a sync tick; remote events trigger one too.
 - Concurrent changes use server-side CAS revision checks. Config overrides use three-way merge; folders use whole-snapshot conflict records that block writes until resolved in the SyncHub console.
+- Each allowlisted skill is one item `synchub/skills/<name>` and each MCP server is one item `synchub/mcp/<name>`. Different skills/servers therefore merge independently; edits to different files in the same skill auto-merge, while same-file/delete-vs-edit or MCP conflicts remain manual.
 - A device token revocation or rotation closes its live WebSocket immediately.
 
 For the full as-built architecture, plugin state machine, data model, verified scope and open questions, see [docs/TECHNICAL_ROUTE.md](./docs/TECHNICAL_ROUTE.md).
@@ -106,6 +111,13 @@ Folder contents are uploaded as opaque bytes protected by TLS, not client-side e
 - Still manual conflicts: enabled/disabled toggles against another edit, switching source/repository, removal-versus-edit, concurrent differing additions, malformed/absent snapshots, or when the local profile drifted after the candidate was captured. No server or cloud changes are required; the existing conflict API already returns base/remote/candidate and accepts the resolving push.
 - Tests: `npm test` covers the real 0.8.2 version-upgrade conflict as well as independent merges, semver upgrades, unsafe cases, publishing the merged revision, applying remote-only updates and keeping ambiguous conflicts open.
 
+### 0.9.0: allowlisted Skills and non-secret MCP definition sync (DSH 0.4 compatibility)
+
+- **Skills**: new opt-in allowlist in Settings → SyncHub. Scans only user roots (`~/.dsh/skills`, `~/.agents/skills`), snapshots each allowed directory bundle (`<name>/SKILL.md` + non-hidden resources) or flat `<name>.md`, and stores it as `synchub/skills/<name>`. Limits: 200 files / 512 KiB per file / 2 MiB raw per skill. Symlinks, hidden files, oversize/invalid snapshots are rejected or the skill is skipped with a warning. Independent file edits inside one skill auto-merge; same-file edits, deletion-vs-edit and format conflicts remain manual.
+- **MCP**: new opt-in allowlist for `mcp-manager.config.servers`, written back through the official `configEditor` and `include:mcp-manager` entry. Only portable definitions sync (`synchub/mcp/<name>`): env/headers must contain `${credential:REF}` templates; literal values, `cwd`, `oauth`, absolute command paths, unknown fields and suspicious URL secrets keep a server local-only (skipped, not truncated). Remote new servers are created disabled; existing enabled flags stay per-device. Independent MCP servers merge automatically; same-server edits stay manual.
+- **DSH 0.4.0-rc.1 compatibility**: widened `engines.dsh` to `>=0.3.0-rc.4 <0.5.0`, verified ConfigEditor contract (`configuration/edit`), MCP manager config shape and skill filesystem roots on the updated client. The DSH 0.4 upgrade guide index has no changes to the services this bundle injects (ConfigEditor / pluginManager / client settings slot); `configEditor` still exposes the same methods.
+- Tests: 16 tests pass, including skill snapshots/limits/merge/conflict engine and MCP sanitisation/apply/enable-preservation/skip-secret-cases.
+
 ## Configuration reference
 
 The bundle inserts a `synchub-dsh` row with these defaults (normally set through the settings panel):
@@ -125,6 +137,12 @@ credentials:
   passphraseEnv: SYNCHUB_CREDENTIALS_PASSPHRASE
   passphrase: ''
 folders: []
+skills:
+  enabled: false
+  allow: []
+mcp:
+  enabled: false
+  allow: []
 watch: true
 ```
 
@@ -137,6 +155,8 @@ watch: true
 - Credential sync uses a shared passphrase (environment variable first, otherwise the locally saved panel value). DSH's local `.credentials.yaml` is plain text protected by OS user permissions; the passphrase adds end-to-end encryption for the cloud copy, not encryption at rest on this device. Without a passphrase the credential engine is skipped and existing local credentials are untouched.
 - There is no smooth passphrase rotation yet: if `synchub/credentials` already exists encrypted with an old passphrase, changing the passphrase directly makes decrypt fail and blocks credential sync. Delete the remote `synchub/credentials` item first, then set the same new passphrase on every device and upload again. Use a high-entropy passphrase (at least 16 random characters recommended).
 - Folder sync is intentional mirroring; review the selected folder and the exclusion list before enabling it.
+- Skills are prompt/instruction bundles and can include scripts/resources; only allowlist skills you trust and review remote changes. Skill sync never reads project/built-in/plugin-bundled roots.
+- MCP definitions can start local processes or connect to remote services. Sync is opt-in and excludes literal secrets/local-only fields; new remote MCP servers stay disabled until enabled on that device. Do not move tokens into literal env/header values; use DSH `${credential:REF}` templates and the local credential store.
 - Auto-install runs third-party plugin code from the remote `synchub/plugins` manifest when `plugins.autoInstall` is on. Only enable it when you trust every device/token that can write the workspace.
 - The server never receives credentials in plaintext when credential sync is used (AES-256-GCM + scrypt envelope).
 

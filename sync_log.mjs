@@ -12,7 +12,7 @@ export const MAX_SYNC_FAILED_LOGS = 1000;
 export const MAX_SYNC_NOTICES = 50;
 
 const CATEGORY_LABELS = {
-  config: '配置', plugins: '插件', credentials: '凭据', folders: '文件夹', connection: '连接', summary: '信息', other: '其他',
+  config: '配置', plugins: '插件', credentials: '凭据', folders: '文件夹', skills: '技能', mcp: 'MCP', connection: '连接', summary: '信息', other: '其他',
 };
 
 export class SyncLogStore {
@@ -137,7 +137,7 @@ export class SyncLogStore {
   startRun({ reason = 'startup', notify = false } = {}) {
     const run = {
       id: ++this.runSeq, reason, notify, startedAt: this.now(),
-      changed: { config: new Set(), plugins: new Set(), credentials: new Set(), folders: new Set() },
+      changed: { config: new Set(), plugins: new Set(), credentials: new Set(), folders: new Set(), skills: new Set(), mcp: new Set() },
     };
     this.activeRun = run;
     if (notify) this.pushNotice('start', '开始同步');
@@ -153,6 +153,8 @@ export class SyncLogStore {
       plugins: run.changed.plugins.size,
       credentials: run.changed.credentials.size,
       folders: run.changed.folders.size,
+      skills: run.changed.skills.size,
+      mcp: run.changed.mcp.size,
     };
     const entry = this.record({
       type: 'info', category: 'summary', action: '同步完成 (增量)',
