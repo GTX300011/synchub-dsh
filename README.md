@@ -16,7 +16,7 @@ The SyncHub server itself is a separate private project and is **not** included 
 
 ## Requirements
 
-- DSH `0.3.0-rc.4` to `<0.5.0`（0.8.2/0.8.3 已在 `0.3.0-rc.5` 验证；0.9.0 适配 `0.4.0-rc.1` 的 ConfigEditor/MCP manager/技能根约定）
+- DSH `>=0.3.0-rc.4 <0.4.0` 或 `>=0.4.0-rc.1 <0.5.0`（0.8.2/0.8.3 已在 `0.3.0-rc.5` 验证；0.9.1 适配 `0.4.0-rc.1` 的 ConfigEditor/MCP manager/技能根约定。范围必须显式包含 0.4 预发布：SemVer 对 `>=0.3.0-rc.4 <0.5.0` 会排除 `0.4.0-rc.1`）
 - A SyncHub server and a device token bound to a workspace
 
 ## Install
@@ -25,7 +25,7 @@ The bundle is a normal DSH profile bundle and has no runtime dependencies.
 
 ### From npm
 
-Published as `synchub-dsh@0.9.0` (latest):
+Published as `synchub-dsh@0.9.1` (latest):
 
 ```text
 plugin_manager install_bundle target="synchub-dsh"
@@ -111,11 +111,11 @@ Folder contents are uploaded as opaque bytes protected by TLS, not client-side e
 - Still manual conflicts: enabled/disabled toggles against another edit, switching source/repository, removal-versus-edit, concurrent differing additions, malformed/absent snapshots, or when the local profile drifted after the candidate was captured. No server or cloud changes are required; the existing conflict API already returns base/remote/candidate and accepts the resolving push.
 - Tests: `npm test` covers the real 0.8.2 version-upgrade conflict as well as independent merges, semver upgrades, unsafe cases, publishing the merged revision, applying remote-only updates and keeping ambiguous conflicts open.
 
-### 0.9.0: allowlisted Skills and non-secret MCP definition sync (DSH 0.4 compatibility)
+### 0.9.1: allowlisted Skills and non-secret MCP definition sync (DSH 0.4 compatibility)
 
 - **Skills**: new opt-in allowlist in Settings → SyncHub. Scans only user roots (`~/.dsh/skills`, `~/.agents/skills`), snapshots each allowed directory bundle (`<name>/SKILL.md` + non-hidden resources) or flat `<name>.md`, and stores it as `synchub/skills/<name>`. Limits: 200 files / 512 KiB per file / 2 MiB raw per skill. Symlinks, hidden files, oversize/invalid snapshots are rejected or the skill is skipped with a warning. Independent file edits inside one skill auto-merge; same-file edits, deletion-vs-edit and format conflicts remain manual.
 - **MCP**: new opt-in allowlist for `mcp-manager.config.servers`, written back through the official `configEditor` and `include:mcp-manager` entry. Only portable definitions sync (`synchub/mcp/<name>`): env/headers must contain `${credential:REF}` templates; literal values, `cwd`, `oauth`, absolute command paths, unknown fields and suspicious URL secrets keep a server local-only (skipped, not truncated). Remote new servers are created disabled; existing enabled flags stay per-device. Independent MCP servers merge automatically; same-server edits stay manual.
-- **DSH 0.4.0-rc.1 compatibility**: widened `engines.dsh` to `>=0.3.0-rc.4 <0.5.0`, verified ConfigEditor contract (`configuration/edit`), MCP manager config shape and skill filesystem roots on the updated client. The DSH 0.4 upgrade guide index has no changes to the services this bundle injects (ConfigEditor / pluginManager / client settings slot); `configEditor` still exposes the same methods.
+- **DSH 0.4.0-rc.1 compatibility**: widened `engines.dsh` to `>=0.3.0-rc.4 <0.4.0 || >=0.4.0-rc.1 <0.5.0`. The explicit second arm is required because SemVer excludes `0.4.0-rc.1` from a plain `<0.5.0` range (verified with semver; 0.9.0 had the wrong range and was superseded by 0.9.1). Verified ConfigEditor contract (`configuration/edit`), MCP manager config shape and skill filesystem roots on the updated client. The DSH 0.4 upgrade guide index has no changes to the services this bundle injects (ConfigEditor / pluginManager / client settings slot); `configEditor` still exposes the same methods.
 - Tests: 16 tests pass, including skill snapshots/limits/merge/conflict engine and MCP sanitisation/apply/enable-preservation/skip-secret-cases.
 
 ## Configuration reference
