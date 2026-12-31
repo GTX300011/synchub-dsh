@@ -25,7 +25,7 @@ The bundle is a normal DSH profile bundle and has no runtime dependencies.
 
 ### From npm
 
-Published as `synchub-dsh@0.9.1` (latest):
+Published as `synchub-dsh@0.9.2` (latest):
 
 ```text
 plugin_manager install_bundle target="synchub-dsh"
@@ -117,6 +117,12 @@ Folder contents are uploaded as opaque bytes protected by TLS, not client-side e
 - **MCP**: new opt-in allowlist for `mcp-manager.config.servers`, written back through the official `configEditor` and `include:mcp-manager` entry. Only portable definitions sync (`synchub/mcp/<name>`): env/headers must contain `${credential:REF}` templates; literal values, `cwd`, `oauth`, absolute command paths, unknown fields and suspicious URL secrets keep a server local-only (skipped, not truncated). Remote new servers are created disabled; existing enabled flags stay per-device. Independent MCP servers merge automatically; same-server edits stay manual.
 - **DSH 0.4.0-rc.1 compatibility**: widened `engines.dsh` to `>=0.3.0-rc.4 <0.4.0 || >=0.4.0-rc.1 <0.5.0`. The explicit second arm is required because SemVer excludes `0.4.0-rc.1` from a plain `<0.5.0` range (verified with semver; 0.9.0 had the wrong range and was superseded by 0.9.1). Verified ConfigEditor contract (`configuration/edit`), MCP manager config shape and skill filesystem roots on the updated client. The DSH 0.4 upgrade guide index has no changes to the services this bundle injects (ConfigEditor / pluginManager / client settings slot); `configEditor` still exposes the same methods.
 - Tests: 16 tests pass, including skill snapshots/limits/merge/conflict engine and MCP sanitisation/apply/enable-preservation/skip-secret-cases.
+
+### 0.9.2: new plugins installed while DSH is running are synced immediately
+
+- Root cause: with `plugins.autoInstall` enabled, `PluginSyncEngine` captured the installed portable plugin names only once when the Host composed the bundle. A plugin installed later (for example through DSHmarket) was excluded by `snapshotLocal()` even though the 800 ms/local watcher fired sync cycles. The snapshot stayed equal to its old baseline, so the UI repeated “同步完成 (增量) 无内容变更” and nothing was pushed.
+- Fix: `PluginSyncEngine.refreshAllowlist()` now consults `pluginManager.listBundles()` on every local/remote reconciliation and extends the managed allowlist with currently installed, portable, profile-scoped third-party bundles when autoInstall is on. Explicit allowlists without autoInstall stay authoritative. Removed/uninstalled names remain tolerated and are not written into the manifest.
+- Test: 17 tests pass, including a regression where `beta` is installed after the engine was constructed; the next tick publishes both alpha and beta against the previous revision.
 
 ## Configuration reference
 

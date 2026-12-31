@@ -214,3 +214,42 @@ test('PluginSyncEngine leaves genuinely ambiguous conflicts open without pushing
   assert.equal(state.plugins.conflictId, 9);
   assert.ok(logs.some(line => line.includes('needs manual resolution') && line.includes('alpha')));
 });
+
+test('PluginSyncEngine auto-discovers plugins installed after startup when autoInstall is enabled', async () => {
+  const hub = {
+    remoteText: manifest([b('alpha', '1.0.0')]), revision: 1,
+    pushes: [],
+    async getItem() {
+      return { revision: this.revision, contentText: this.remoteText, contentHash: hashManifest(this.remoteText) };
+    },
+    async push(args) {
+      this.pushes.push(args);
+      this.remoteText = args.payloadText;
+      this.revision += 1;
+      return { conflict: false, status: 'accepted', revision: this.revision, seq: 10, contentHash: hashManifest(this.remoteText) };
+    },
+  };
+  const installed = [b('alpha', '1.0.0')].map(x => ({ ...x, installed: true, availability: 'profile', update: 'registry' }));
+  const manager = {
+    async listBundles({ names } = {}) {
+      return installed.filter(x => !names || names.includes(x.name)).map(x => ({ ...x }));
+    },
+  };
+  const state = { plugins: { baselineHash: hashManifest(hub.remoteText), baselineRevision: 1, conflictId: 0, pending: null, retryAt: 0 } };
+  const logs = [];
+  const engine = new PluginSyncEngine({
+    pluginManager: manager, client: hub, autoInstall: true, allow: ['alpha'], state,
+    logger: { info: m => logs.push(m), warn: m => logs.push(m) }, persist() {},
+    mutationIdFactory: () => 'mutation-new-plugin', eventDriven: true,
+  });
+  // The Host was already running when the user installed beta.
+  installed.push({ ...b('beta', '2.3.4'), installed: true, availability: 'profile', update: 'registry' });
+  engine.start();
+  await engine.tick();
+  assert.equal(hub.pushes.length, 1, 'a plugin installed after startup must cause a manifest push');
+  assert.equal(hub.pushes[0].baseRevision, 1);
+  assert.deepEqual(JSON.parse(hub.pushes[0].payloadText).bundles.map(x => x.name), ['alpha', 'beta']);
+  assert.equal(state.plugins.baselineRevision, 2);
+  assert.ok(engine.allow.includes('beta'));
+  assert.ok(logs.some(line => line.includes('auto-discovered') && line.includes('beta')));
+});

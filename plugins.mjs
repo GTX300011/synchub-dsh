@@ -157,6 +157,35 @@ export class PluginSyncEngine {
     this.logWarn(message);
   }
 
+  /**
+   * In auto-install mode the managed set must follow the live profile, not
+   * only the list captured when the Host first composed this bundle. A plugin
+   * installed later through DSH's plugin manager is a local inventory change
+   * and should be published on the next reconciliation. Without auto-install
+   * the explicit allowlist stays authoritative.
+   */
+  async refreshAllowlist() {
+    if (!this.autoInstall) return;
+    let listed;
+    try { listed = await this.pluginManager.listBundles(); }
+    catch (error) {
+      this.logWarn(`could not refresh installed plugin allowlist: ${error?.message ?? String(error)}`);
+      return;
+    }
+    const added = [];
+    for (const bundle of Array.isArray(listed) ? listed : []) {
+      if (!bundle || bundle.installed !== true || bundle.availability !== 'profile') continue;
+      if (!allowedBundleName(bundle.name) || !isPortableSource(bundle.source)) continue;
+      if (!this.allow.includes(bundle.name)) {
+        this.allow.push(bundle.name);
+        added.push(bundle.name);
+      }
+    }
+    if (added.length > 0) {
+      this.logInfo(`auto-discovered installed plugin bundle(s): ${added.sort().join(', ')}`);
+    }
+  }
+
   start() {
     if (!this.stopped) return;
     this.stopped = false;
@@ -197,6 +226,7 @@ export class PluginSyncEngine {
   }
 
   async snapshotLocal() {
+    await this.refreshAllowlist();
     const listed = await this.pluginManager.listBundles({ names: [...this.allow] });
     const bundles = Array.isArray(listed) ? listed : [];
     for (const bundle of bundles) {
@@ -256,6 +286,7 @@ export class PluginSyncEngine {
   async applyRemote(remote) {
     const manager = this.pluginManager;
     const desired = new Map(remote.bundles.map(bundle => [bundle.name, bundle]));
+    await this.refreshAllowlist();
     const current = await manager.listBundles({ names: [...this.allow] });
     const managed = (Array.isArray(current) ? current : []).filter(bundle =>
       this.allow.includes(bundle?.name) && bundle.installed === true

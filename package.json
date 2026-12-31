@@ -1,6 +1,6 @@
 {
   "name": "synchub-dsh",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "DeepSeek Harness Host bundle: sync profile settings, plugins, credentials, allowlisted custom skills/MCP definitions and selected folders with SyncHub over WebSocket.",
   "type": "module",
   "main": "index.mjs",
